@@ -6,7 +6,7 @@
 //! that socket.
 
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::ExitCode;
 
@@ -130,7 +130,22 @@ fn one_map(stream: &mut UnixStream) -> Result<(), String> {
         return Err(format!("child parent {parent} is not peer {peer}"));
     }
     check_workload(ns0, workload)?;
-    nsbx_sys::map_ranges(pid, ns0, workload).map_err(|e| e.to_string())?;
+    // Pin the task with a pidfd, then write the map through the /proc directory
+    // that belonged to that task. A recycled numeric pid is a different directory.
+    let pidfd = nsbx_sys::pidfd_open(pid).map_err(|e| e.to_string())?;
+    if nsbx_sys::pidfd_pid(pidfd.as_fd()).map_err(|e| e.to_string())? != pid {
+        return Err("pidfd does not name that pid".into());
+    }
+    let dir = nsbx_sys::open_pid_dir(pid).map_err(|e| e.to_string())?;
+    let cgroup = nsbx_sys::read_proc_file(dir.as_fd(), "cgroup").map_err(|e| e.to_string())?;
+    if !cgroup.contains("/jobs/") {
+        return Err("child is not in a job cgroup".into());
+    }
+    nsbx_sys::map_ranges_at(dir.as_fd(), ns0, workload).map_err(|e| e.to_string())?;
+    nsbx_sys::pidfd_send_signal(pidfd.as_fd(), 0).map_err(|_| "child died during the map")?;
+    if nsbx_sys::pidfd_pid(pidfd.as_fd()).map_err(|e| e.to_string())? != pid {
+        return Err("pid changed during the map".into());
+    }
     stream.write_all(b"ok\n").map_err(|e| e.to_string())?;
     Ok(())
 }

@@ -239,7 +239,7 @@
 
               def exercise(node):
                   node.succeed("nix-store --load-db < /etc/nsbx/registration")
-                  env = node.succeed("readlink -f ${runtime}/env").strip()
+                  env = node.succeed("readlink -f ${runtime}").strip()
                   etc = node.succeed("readlink -f ${runtime}/etc").strip()
                   node.succeed(
                       "for i in $(seq 1 50); do test -S /run/nsbx-idmap.sock && exit 0; sleep 0.1; done; "

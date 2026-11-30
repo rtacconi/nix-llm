@@ -64,6 +64,7 @@ pub fn run() -> Result<(), String> {
         }
     }
     let layout = nsbx_cgroup::Layout::establish().map_err(|e| e.to_string())?;
+    layout.reap_abandoned().map_err(|e| e.to_string())?;
     if socket.exists() {
         std::fs::remove_file(&socket).map_err(|e| e.to_string())?;
     }
@@ -141,10 +142,29 @@ fn ensure_delegated() -> Result<(), String> {
 }
 
 fn serve(stream: &UnixStream, host: &Host<'_>) -> Result<(), String> {
+    let mut live = None;
+    let result = serve_loop(stream, host, &mut live);
+    if let Some(job) = live.take() {
+        release(job);
+    }
+    result
+}
+
+fn release(job: Live) {
+    let _ = job.box_.job.kill();
+    let _ = job.box_.job.wait_empty(Duration::from_secs(2));
+    let _ = job.box_.job.remove();
+}
+
+fn serve_loop(
+    stream: &UnixStream,
+    host: &Host<'_>,
+    live: &mut Option<Live>,
+) -> Result<(), String> {
     let fd = stream.as_raw_fd();
     let mut buf = Vec::new();
     let mut hello = false;
-    let mut live: Option<Live> = None;
+    let mut partial_at: Option<Instant> = None;
     let mut done: BTreeMap<String, (String, Vec<u8>)> = BTreeMap::new();
     let mut tmp = [0u8; 4096];
     loop {
@@ -160,9 +180,17 @@ fn serve(stream: &UnixStream, host: &Host<'_>) -> Result<(), String> {
         }
         if live.as_ref().is_some_and(|job| job.finished) {
             if let Some(job) = live.take() {
-                let _ = job.box_.job.wait_empty(Duration::from_secs(2));
-                let _ = job.box_.job.remove();
+                release(job);
             }
+        }
+        if buf.is_empty() {
+            partial_at = None;
+        } else if partial_at.is_none() {
+            partial_at = Some(Instant::now());
+        }
+        if partial_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(5)) {
+            send_error(fd, "frame body exceeded 5s")?;
+            return Ok(());
         }
         let mut polls = vec![PollFd::new(stream, PollFlags::IN)];
         // A running job also has to notice cancel grace and pipe readability.
@@ -178,7 +206,15 @@ fn serve(stream: &UnixStream, host: &Host<'_>) -> Result<(), String> {
             Ok(n) => n,
             Err(err) if would_block(&err) => {
                 if live.is_none() {
-                    let _ = poll(&mut polls, None).map_err(|e| e.to_string())?;
+                    let wait = if buf.is_empty() {
+                        None
+                    } else {
+                        Some(Timespec {
+                            tv_sec: 5,
+                            tv_nsec: 0,
+                        })
+                    };
+                    let _ = poll(&mut polls, wait.as_ref()).map_err(|e| e.to_string())?;
                 }
                 continue;
             }
@@ -231,7 +267,7 @@ fn serve(stream: &UnixStream, host: &Host<'_>) -> Result<(), String> {
                         send_error(fd, "job_id was already used with a different request")?;
                         return Ok(());
                     }
-                    live = Some(start_job(fd, &submit, host)?);
+                    *live = Some(start_job(fd, &submit, host)?);
                 }
                 FrameType::Credit => {
                     let credit = msg::Credit::parse(&payload).map_err(|e| e.to_string())?;
@@ -267,6 +303,8 @@ fn serve(stream: &UnixStream, host: &Host<'_>) -> Result<(), String> {
 struct Live {
     id: String,
     hash: String,
+    policy_hash: String,
+    output_cap: u64,
     box_: Sandbox,
     credit: u64,
     seq: u64,
@@ -361,9 +399,11 @@ fn start_job(fd: i32, submit: &Submit, host: &Host<'_>) -> Result<Live, String> 
         reject(fd, submit, "unsupported_feature", "network", "egress-proxy")?;
         return Err("egress proxy is not implemented".into());
     }
-    let runtime = runtimes
+    let given = runtimes
         .get(profile_name)
         .ok_or_else(|| format!("no --runtime for {profile_name}"))?;
+    let tied = tie_runtime(given, profile_name, profile, seccomp, etc)?;
+    let runtime = tied.env.to_str().ok_or("runtime path is not utf-8")?;
     let argv0 = effective["argv"]
         .as_array()
         .and_then(|a| a.first())
@@ -431,7 +471,21 @@ fn start_job(fd: i32, submit: &Submit, host: &Host<'_>) -> Result<Live, String> 
     } else {
         spawn::IdMap::Slot { base: 2_000_000 }
     };
-    let started_box = spawn::spawn(layout, "job", &spec, memory, pids.max(1), map, *idmap_sock)?;
+    let cpu = if layout.controllers().contains("cpu") {
+        Some((profile.cpu.quota_us, profile.cpu.period_us))
+    } else {
+        None
+    };
+    let started_box = spawn::spawn(
+        layout,
+        "job",
+        &spec,
+        memory,
+        pids.max(1),
+        cpu,
+        map,
+        *idmap_sock,
+    )?;
     let warden = match crate::warden::spawn(
         started_box.stdout,
         started_box.stderr,
@@ -441,6 +495,8 @@ fn start_job(fd: i32, submit: &Submit, host: &Host<'_>) -> Result<Live, String> 
         Ok(warden) => warden,
         Err(err) => {
             let _ = started_box.job.kill();
+            let _ = started_box.job.wait_empty(Duration::from_secs(2));
+            let _ = started_box.job.remove();
             return Err(err);
         }
     };
@@ -466,6 +522,8 @@ fn start_job(fd: i32, submit: &Submit, host: &Host<'_>) -> Result<Live, String> 
     Ok(Live {
         id: submit.job_id.to_string(),
         hash: submit.request_hash.clone(),
+        policy_hash: tied.policy_hash,
+        output_cap: output_cap,
         box_: sandbox,
         credit: INITIAL_WINDOW,
         seq: 0,
@@ -534,6 +592,16 @@ fn pump(sock: i32, job: &mut Live) -> Result<(), String> {
     index += 1;
     if ready_flags[index] {
         job.sandbox_done = true;
+    }
+    let produced = job.stdout_bytes.saturating_add(job.stderr_bytes);
+    if !job.out_open
+        && !job.err_open
+        && job.output_cap > 0
+        && produced >= job.output_cap
+        && !job.sandbox_done
+    {
+        job.truncated = true;
+        let _ = job.box_.job.kill();
     }
     if job.sandbox_done && !job.out_open && !job.err_open && !job.finished {
         finish(sock, job)?;
@@ -606,10 +674,16 @@ fn finish(sock: i32, job: &mut Live) -> Result<(), String> {
     let _ = read_some(job.box_.report.as_raw_fd(), &mut job.report);
     let report = String::from_utf8_lossy(&job.report);
     let failure = setup_failure(&report);
+    let oom_kills = job.box_.job.oom_kills().unwrap_or(0);
+    let memory_peak = job.box_.job.memory_peak().unwrap_or(0);
+    let produced = job.stdout_bytes.saturating_add(job.stderr_bytes);
+    let capped = job.output_cap > 0 && produced >= job.output_cap;
     let (reason, exit_code) = termination(
         failure.is_some(),
         job.wall_hit,
         job.cancel.is_some(),
+        oom_kills > 0,
+        capped,
         waited.exit_code(),
     );
     let result = ResultV1 {
@@ -621,8 +695,8 @@ fn finish(sock: i32, job: &mut Live) -> Result<(), String> {
         wall_ms: u64::try_from(job.started.elapsed().as_millis()).unwrap_or(u64::MAX),
         cpu_user_us: 0,
         cpu_sys_us: 0,
-        memory_peak_bytes: 0,
-        oom_kills: 0,
+        memory_peak_bytes: memory_peak,
+        oom_kills,
         pids_limit_hits: 0,
         stdout_bytes: job.stdout_bytes,
         stderr_bytes: job.stderr_bytes,
@@ -630,7 +704,7 @@ fn finish(sock: i32, job: &mut Live) -> Result<(), String> {
         artifacts,
         cleanup: Cleanup::Ok,
         runtime: job.runtime.clone(),
-        policy_hash: job.hash.clone(),
+        policy_hash: job.policy_hash.clone(),
         insecure_dev_mode: dev_mode(),
     };
     let _ = sock;
@@ -656,6 +730,8 @@ fn termination(
     setup_failed: bool,
     wall: bool,
     cancel: bool,
+    oom: bool,
+    output_capped: bool,
     exit: Option<i32>,
 ) -> (TerminationReason, Option<i32>) {
     if setup_failed {
@@ -664,11 +740,108 @@ fn termination(
         (TerminationReason::WallTimeout, None)
     } else if cancel && exit.is_none() {
         (TerminationReason::Cancelled, None)
+    } else if oom {
+        (TerminationReason::Oom, None)
+    } else if output_capped {
+        (TerminationReason::OutputLimit, None)
     } else if let Some(code) = exit {
         (TerminationReason::Exited, Some(code))
     } else {
-        (TerminationReason::Signaled, None)
+        // The supervisor did not ask for this signal. Init or the workload died.
+        (TerminationReason::SandboxDied, None)
     }
+}
+
+struct TiedRuntime {
+    env: PathBuf,
+    policy_hash: String,
+}
+
+/// Production runtimes are the `mkRuntime` output: `policy.json` names that
+/// store path, and the BPF hash and Landlock digest must match what this
+/// supervisor would compile and mount. Dev mode may pass a bare env path.
+fn tie_runtime(
+    given: &str,
+    profile_name: &str,
+    profile: &nsbx_policy::Profile,
+    seccomp_dir: &Path,
+    etc: &Path,
+) -> Result<TiedRuntime, String> {
+    let root = Path::new(given);
+    let policy_path = root.join("policy.json");
+    if !policy_path.is_file() {
+        if !dev_mode() {
+            return Err(format!("{given} has no policy.json"));
+        }
+        return Ok(TiedRuntime {
+            env: root.to_path_buf(),
+            policy_hash: "insecure-dev".into(),
+        });
+    }
+    let text = std::fs::read_to_string(&policy_path).map_err(|e| e.to_string())?;
+    let doc: nsbx_policy::document::PolicyDocument =
+        serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let runtime = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
+    let runtime_s = runtime
+        .to_str()
+        .ok_or("runtime path is not utf-8")?
+        .to_string();
+    nsbx_policy::document::binds(&doc, &runtime_s)?;
+    if doc.profile != profile_name {
+        return Err(format!(
+            "policy profile {} does not match {profile_name}",
+            doc.profile
+        ));
+    }
+    if doc.profile_version != profile.version {
+        return Err(format!(
+            "policy version {} does not match {}",
+            doc.profile_version, profile.version
+        ));
+    }
+    let env = std::fs::canonicalize(root.join("env")).map_err(|e| format!("runtime env: {e}"))?;
+    let etc_tied =
+        std::fs::canonicalize(root.join("etc")).map_err(|e| format!("runtime etc: {e}"))?;
+    let etc_given = std::fs::canonicalize(etc).map_err(|e| format!("etc: {e}"))?;
+    if etc_tied != etc_given {
+        return Err("etc does not match the runtime that policy.json names".into());
+    }
+    let paths_text = std::fs::read_to_string(root.join("store-paths"))
+        .map_err(|e| format!("store-paths: {e}"))?;
+    let paths: Vec<String> = paths_text
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    if !paths.iter().all(|path| spawn::is_store_path(path)) {
+        return Err("store-paths contains a path outside /nix/store".into());
+    }
+    let env_s = env.to_str().ok_or("env path is not utf-8")?;
+    if !paths.iter().any(|path| path == env_s) {
+        return Err("runtime env is not in the co-built closure".into());
+    }
+    let digest = format!(
+        "{:016x}",
+        nsbx_policy::document::landlock_digest(&paths)
+    );
+    if digest != doc.landlock_digest {
+        return Err("landlock digest does not match store-paths".into());
+    }
+    let sources = nsbx_policy::bpf::load_sources(seccomp_dir).map_err(|e| e.to_string())?;
+    let resolved =
+        nsbx_policy::seccomp::resolve(&profile.seccomp, &sources).map_err(|e| e.to_string())?;
+    let programs = nsbx_policy::bpf::compile(&resolved).map_err(|e| e.to_string())?;
+    let fingerprint = format!("{:016x}", nsbx_policy::bpf::fingerprint(&programs));
+    if fingerprint != doc.bpf_hash {
+        return Err(format!(
+            "bpf hash {fingerprint} does not match policy {}",
+            doc.bpf_hash
+        ));
+    }
+    Ok(TiedRuntime {
+        env,
+        policy_hash: doc.bpf_hash,
+    })
 }
 
 fn render_spec(
@@ -957,9 +1130,22 @@ mod tests {
 
     #[test]
     fn wall_timeout_outranks_a_signal() {
-        let (reason, code) = termination(false, true, true, None);
+        let (reason, code) = termination(false, true, true, false, false, None);
         assert_eq!(reason, TerminationReason::WallTimeout);
         assert_eq!(code, None);
+    }
+
+    #[test]
+    fn a_signal_without_a_supervisor_kill_is_sandbox_died() {
+        let (reason, code) = termination(false, false, false, false, false, None);
+        assert_eq!(reason, TerminationReason::SandboxDied);
+        assert_eq!(code, None);
+    }
+
+    #[test]
+    fn oom_outranks_a_normal_exit_code() {
+        let (reason, _) = termination(false, false, false, true, false, Some(0));
+        assert_eq!(reason, TerminationReason::Oom);
     }
 
     #[test]
@@ -967,7 +1153,7 @@ mod tests {
         let report = "/\n/tmp\nERR chown: Operation not permitted (os error 1)\n";
         let failure = setup_failure(report);
         assert!(failure.is_some());
-        let (reason, code) = termination(failure.is_some(), false, false, Some(99));
+        let (reason, code) = termination(failure.is_some(), false, false, false, false, Some(99));
         assert_eq!(reason, TerminationReason::SetupFailed);
         assert_eq!(code, Some(99));
     }
@@ -983,7 +1169,7 @@ mod tests {
 
     #[test]
     fn a_clean_exit_stays_exited() {
-        let (reason, code) = termination(false, false, false, Some(0));
+        let (reason, code) = termination(false, false, false, false, false, Some(0));
         assert_eq!(reason, TerminationReason::Exited);
         assert_eq!(code, Some(0));
     }

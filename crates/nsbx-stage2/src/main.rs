@@ -112,7 +112,12 @@ fn setup_main() {
                 Ok(restricted) => restricted,
                 Err(err) => fail(&err.to_string()),
             }
+        } else if spec.production {
+            fail("production spec has no profile");
         } else {
+            // Filesystem tests build a spec with no profile. Production refuses
+            // that path above: the baseline filter allows every syscall except
+            // clone3, which is not a workload policy.
             match pivoted.apply_baseline() {
                 Ok(restricted) => restricted,
                 Err(err) => fail(&err.to_string()),
@@ -134,6 +139,12 @@ fn setup_main() {
         signal: None,
     });
     let code = waited.code.unwrap_or(99);
+    // Descendants of a double fork are still in this pid namespace. Reap them
+    // before reading the workspace, so a live process cannot swap a file for
+    // a symlink between the type check and the read.
+    if let Err(err) = nsbx_sys::reap_namespace() {
+        fail(&err.to_string());
+    }
     let items = collect::gather(&spec.collect);
     if let Ok(bytes) = nsbx_proto::status::encode(code, &items) {
         let _ = nsbx_sys::write_fd(8, &bytes);

@@ -29,6 +29,7 @@ pub fn spawn(
     spec: &str,
     memory_max: u64,
     pids_max: u32,
+    cpu: Option<(u64, u64)>,
     idmap: IdMap,
     idmap_sock: Option<&Path>,
 ) -> Result<Sandbox, String> {
@@ -38,8 +39,8 @@ pub fn spawn(
             Limits {
                 memory_max,
                 pids_max,
-                cpu_quota_us: None,
-                cpu_period_us: None,
+                cpu_quota_us: cpu.map(|pair| pair.0),
+                cpu_period_us: cpu.map(|pair| pair.1),
             },
         )
         .map_err(|e| e.to_string())?;
@@ -93,6 +94,8 @@ pub fn spawn(
     drop(program);
     if let Err(err) = apply_idmap(&idmap, child.pid, idmap_sock) {
         let _ = job.kill();
+        let _ = job.wait_empty(Duration::from_secs(2));
+        let _ = job.remove();
         return Err(err);
     }
     write_all(sync_w.as_raw_fd(), b"x")?;

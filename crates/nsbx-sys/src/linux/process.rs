@@ -1,10 +1,93 @@
 //! pidfd signal and wait.
 
-use std::os::fd::BorrowedFd;
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 
 use rustix::process::{WaitId, WaitIdOptions, WaitIdStatus};
 
 use crate::Error;
+
+/// Open a pidfd for `pid`. The fd keeps referring to that task if the numeric
+/// pid is reused.
+pub fn pidfd_open(pid: i32) -> Result<OwnedFd, Error> {
+    // SAFETY: pidfd_open allocates a new fd for `pid` or returns -1. On
+    // success the caller owns that fd.
+    let rc = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+    if rc < 0 {
+        Err(Error::last("pidfd_open"))
+    } else {
+        // SAFETY: the kernel returned a new pidfd. We take ownership.
+        Ok(unsafe { OwnedFd::from_raw_fd(rc as RawFd) })
+    }
+}
+
+/// `Pid:` from `/proc/self/fdinfo` for a pidfd. This is the task the fd names,
+/// not whatever now occupies that numeric pid.
+pub fn pidfd_pid(pidfd: BorrowedFd<'_>) -> Result<i32, Error> {
+    let text = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", pidfd.as_raw_fd()))
+        .map_err(|e| Error::from_io("fdinfo", e))?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("Pid:") {
+            return rest.trim().parse::<i32>().map_err(|_| {
+                Error::from_io("fdinfo", std::io::Error::other(format!("bad Pid line {line}")))
+            });
+        }
+    }
+    Err(Error::from_io(
+        "fdinfo",
+        std::io::Error::other("no Pid line"),
+    ))
+}
+
+/// Kill every other process in this pid namespace and reap until `ECHILD`.
+/// Pid 1 is not signalled by `kill(-1)`. Call this only from stage 2.
+pub fn reap_namespace() -> Result<(), Error> {
+    // SAFETY: getpid cannot fail. This guard is what keeps a stage 2 that was
+    // started outside a new pid namespace from signalling the host.
+    let pid = unsafe { libc::getpid() };
+    if pid != 1 {
+        return Err(Error::from_io(
+            "reap",
+            std::io::Error::other(format!("refusing to signal the host from pid {pid}")),
+        ));
+    }
+    // SAFETY: from pid 1, kill(-1, SIGKILL) signals every other process in
+    // this pid namespace and does not signal the caller.
+    let rc = unsafe { libc::kill(-1, libc::SIGKILL) };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ESRCH) {
+            return Err(Error::from_io("kill", err));
+        }
+    }
+    for _ in 0..100 {
+        // SAFETY: waitpid(-1) reaps one child of this process. WNOHANG returns
+        // immediately when no child has exited.
+        let rc = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) };
+        if rc == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            continue;
+        }
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ECHILD) {
+                return Ok(());
+            }
+            return Err(Error::from_io("waitpid", err));
+        }
+    }
+    // SAFETY: a blocking wait for whatever is still exiting.
+    let rc = unsafe { libc::waitpid(-1, std::ptr::null_mut(), 0) };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ECHILD) {
+            Ok(())
+        } else {
+            Err(Error::from_io("waitpid", err))
+        }
+    } else {
+        Ok(())
+    }
+}
 
 pub fn pidfd_send_signal(pidfd: BorrowedFd<'_>, signal: i32) -> Result<(), Error> {
     let sig = rustix::process::Signal::from_named_raw(signal).ok_or_else(|| {

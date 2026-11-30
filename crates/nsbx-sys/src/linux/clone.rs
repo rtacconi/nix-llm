@@ -158,6 +158,69 @@ pub fn map_ranges(pid: i32, ns0_host: u32, workload_host: u32) -> Result<(), Err
     Ok(())
 }
 
+/// Same map as [`map_ranges`], written through a `/proc/<pid>` directory fd
+/// opened before the write. A reused numeric pid is a different directory.
+pub fn map_ranges_at(
+    dir: std::os::fd::BorrowedFd<'_>,
+    ns0_host: u32,
+    workload_host: u32,
+) -> Result<(), Error> {
+    if ns0_host == workload_host {
+        return Err(Error::from_io(
+            "uid map",
+            io::Error::other("uid ranges overlap"),
+        ));
+    }
+    let body = format!("0 {ns0_host} 1\n1000 {workload_host} 1\n");
+    write_proc(dir, "gid_map", &body)?;
+    write_proc(dir, "uid_map", &body)?;
+    Ok(())
+}
+
+/// `/proc/<pid>` as a directory fd. Pair this with a pidfd so a recycled pid
+/// cannot be the directory that receives the map.
+pub fn open_pid_dir(pid: i32) -> Result<std::os::fd::OwnedFd, Error> {
+    let path = format!("/proc/{pid}");
+    let c = std::ffi::CString::new(path.clone())
+        .map_err(|_| Error::from_io("proc", io::Error::other("interior nul")))?;
+    rustix::fs::open(
+        &c,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|e| Error::from_io("proc", io::Error::new(io::ErrorKind::Other, e.to_string())))
+}
+
+pub fn read_proc_file(dir: std::os::fd::BorrowedFd<'_>, name: &str) -> Result<String, Error> {
+    let fd = open_proc_file(dir, name, rustix::fs::OFlags::RDONLY)?;
+    let mut file = std::fs::File::from(fd);
+    let mut buf = String::new();
+    std::io::Read::read_to_string(&mut file, &mut buf).map_err(|e| Error::from_io("proc", e))?;
+    Ok(buf)
+}
+
+fn write_proc(dir: std::os::fd::BorrowedFd<'_>, name: &str, body: &str) -> Result<(), Error> {
+    let fd = open_proc_file(dir, name, rustix::fs::OFlags::WRONLY)?;
+    let mut file = std::fs::File::from(fd);
+    std::io::Write::write_all(&mut file, body.as_bytes()).map_err(|e| {
+        Error::from_io(
+            "uid map",
+            io::Error::new(e.kind(), format!("{name}: {e}")),
+        )
+    })
+}
+
+fn open_proc_file(
+    dir: std::os::fd::BorrowedFd<'_>,
+    name: &str,
+    flags: rustix::fs::OFlags,
+) -> Result<std::os::fd::OwnedFd, Error> {
+    let c = std::ffi::CString::new(name)
+        .map_err(|_| Error::from_io("proc", io::Error::other("interior nul")))?;
+    rustix::fs::openat(dir, &c, flags | rustix::fs::OFlags::CLOEXEC, rustix::fs::Mode::empty())
+        .map_err(|e| Error::from_io("proc", io::Error::new(io::ErrorKind::Other, format!("{name}: {e}"))))
+}
+
 /// Root-only check that a two-range map is what the child observes.
 pub fn prove_slot_map() -> Result<(), Error> {
     if crate::euid() != 0 {

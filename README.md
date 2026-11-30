@@ -7,7 +7,7 @@ three parts:
 - immutable runtimes, each built with Nix together with its own security policy;
 - an asyncio Python service that agents call.
 
-**Status:** the design is complete. The platform-neutral core is implemented (see below); the Linux kernel-facing parts (supervisor, stage 2, idmap, warden) are next and need a Linux host.
+**Status:** the namespace backend runs a real workload on Linux. The microVM backend is specified and rejected at admission; it is not implemented. See the table below for what is tested and what is not.
 
 ## Documents
 
@@ -17,10 +17,11 @@ three parts:
 | [docs/verification.md](docs/verification.md) | M0: each §4 claim checked against kernel docs, man-pages and the pinned crates, plus experiments E1–E7 |
 | [docs/literature-review.md](docs/literature-review.md) | Findings from 19 papers on LLM-agent sandboxing and privilege control, with citations |
 | [docs/content-safety.md](docs/content-safety.md) | Repository rules that keep the repo free of antivirus false positives |
+| [docs/microvm.md](docs/microvm.md) | MicroVM backend: intended interface, and the work that is not done |
 
 ## Platform
 
-- The runtime needs Linux 6.6 or newer.
+- The runtime needs Linux 6.6 or newer, with Landlock ABI 3 or newer (TRUNCATE). The supervisor and stage 2 refuse to run a workload when that ABI is missing. They do not install a weaker ruleset.
 - On macOS you can edit the code and run the platform-neutral unit tests.
 - Integration and security tests need a Linux host or a NixOS VM with KVM.
 
@@ -29,15 +30,18 @@ three parts:
 | Component | Path | Status |
 |-----------|------|--------|
 | `nsbx/1` protocol codec and messages | [crates/nsbx-proto](crates/nsbx-proto) | Done: frame codec, JSON and binary payloads, property tests; Kani proves the decoder never panics or over-reads (8-byte bound) |
-| Policy: profiles, `narrow()`, paths, seccomp sources | [crates/nsbx-policy](crates/nsbx-policy) | Done: narrow-only on every field with structured denials, write-back guard, seccomp source resolution with mandatory kill list. Property test checks `effective ⊆ request ⊆ principal ⊆ profile` over 2,000 cases, and Kani proves the numeric limit decision is narrow-only for all u64 inputs. BPF compilation is Linux-only and not started |
+| Policy: profiles, `narrow()`, paths, seccomp sources | [crates/nsbx-policy](crates/nsbx-policy) | Done: narrow-only on every field with structured denials, write-back guard, seccomp source resolution with mandatory kill list, Linux BPF compile and fingerprint. Property test checks `effective ⊆ request ⊆ principal ⊆ profile` over 2,000 cases, and Kani proves the numeric limit decision is narrow-only for all u64 inputs |
 | Lifecycle core | [crates/nsbx-core](crates/nsbx-core) | Done: job state machine, UID slot allocator with quarantine, effect epochs; property-tested |
 | Admin policy files | [policy/](policy) | `python-compute` and `cli-text` profiles; `base`, `python`, `node`, `cli` seccomp sources |
 | PyO3 binding for `narrow()` | [crates/nsbx-pyo3](crates/nsbx-pyo3) | Done: the orchestrator and the supervisor narrow with the same Rust code. Built by maturin through Nix, with type stubs |
 | Orchestrator (Python) | [python/](python) | Done against a fake supervisor: HTTP API incl. `/v1/run` and `/v1/profiles/{name}/environment`, auth, principal caps, policy denials (422) from the shared `narrow()`, idempotency, admission control, credit flow control, SSE, cancel, fail-closed disconnect, backstop deadline |
 | Syscalls and cgroup v2 | [crates/nsbx-sys](crates/nsbx-sys), [crates/nsbx-cgroup](crates/nsbx-cgroup) | Linux: `clone3` into a delegated cgroup, pidfd, mount helpers. `nsbx-sys` is the only crate with `unsafe` |
-| Stage 2 filesystem | [crates/nsbx-stage2](crates/nsbx-stage2) | Typestate through `Restricted<SeccompApplied>`. Pivot, exact mountinfo, `python3 -c`. Profile seccomp and Landlock are next |
-| Runtimes | [flake.nix](flake.nix) `mkRuntime` | `python-compute` and `cli-text`. BPF hash is added with the profile compiler |
-| Supervisor, full stage 2, idmap, warden | — | Not started |
+| Stage 2 | [crates/nsbx-stage2](crates/nsbx-stage2) | Pivot, Landlock (ABI ≥ 3, hard requirement, no downgrade), profile seccomp, privilege drop. A production spec with no profile does not exec. Dev specs without a profile still use a `clone3`→`ENOSYS` baseline; that path is not a workload policy |
+| Artefacts | [crates/nsbx-stage2/src/collect.rs](crates/nsbx-stage2/src/collect.rs) | After the pid namespace is reaped. `openat2` with `RESOLVE_BENEATH`, `NO_SYMLINKS` and `NO_MAGICLINKS`. Symlinks and `..` are not collected. `host_executable_risk` flags names such as `flake.nix` |
+| Runtimes | [flake.nix](flake.nix) `mkRuntime` | `python-compute` and `cli-text`. One derivation writes `policy.json` (runtime path, BPF hash, Landlock digest). A production supervisor refuses a runtime whose `policy.json` does not match |
+| Supervisor | [crates/nsbx-supervisor](crates/nsbx-supervisor) | One orchestrator connection. Narrows the request, `clone3` into a cgroup, idmap, credits, cancel, wall deadline. Client disconnect and protocol errors `cgroup.kill` the job. Startup removes leftover job cgroups. `oom` and `sandbox_died` are reported. `cpu.max` is written when the cpu controller is delegated |
+| idmap and warden | [crates/nsbx-idmap](crates/nsbx-idmap), [crates/nsbx-warden](crates/nsbx-warden) | idmap writes the map through a `/proc` directory fd pinned by a pidfd, and only for a child in `jobs/`. The warden has an empty Landlock ruleset and a short seccomp allow list |
+| MicroVM | — | Not implemented. Admission returns `unsupported_feature` and does not fall back to namespaces. Outstanding work is [docs/microvm.md](docs/microvm.md) |
 
 ## Development
 

@@ -49,6 +49,34 @@ pub fn map_ranges(_pid: i32, _ns0_host: u32, _workload_host: u32) -> Result<(), 
     no("map_ranges")
 }
 
+pub fn map_ranges_at(
+    _dir: BorrowedFd<'_>,
+    _ns0_host: u32,
+    _workload_host: u32,
+) -> Result<(), Error> {
+    no("map_ranges_at")
+}
+
+pub fn open_pid_dir(_pid: i32) -> Result<OwnedFd, Error> {
+    no("open_pid_dir")
+}
+
+pub fn read_proc_file(_dir: BorrowedFd<'_>, _name: &str) -> Result<String, Error> {
+    no("read_proc_file")
+}
+
+pub fn pidfd_open(_pid: i32) -> Result<OwnedFd, Error> {
+    no("pidfd_open")
+}
+
+pub fn pidfd_pid(_pidfd: BorrowedFd<'_>) -> Result<i32, Error> {
+    no("pidfd_pid")
+}
+
+pub fn reap_namespace() -> Result<(), Error> {
+    no("reap_namespace")
+}
+
 pub fn ppid(_pid: i32) -> Result<i32, Error> {
     no("ppid")
 }

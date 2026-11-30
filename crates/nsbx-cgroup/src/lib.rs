@@ -171,6 +171,41 @@ impl Layout {
         &self.controllers
     }
 
+    /// Kill and remove every job directory left by a previous supervisor.
+    /// A cgroup that does not drain is an error: the next job must not share it.
+    pub fn reap_abandoned(&self) -> Result<(), Error> {
+        let entries = std::fs::read_dir(&self.jobs_path).map_err(|e| Error::io("readdir", e))?;
+        for ent in entries {
+            let ent = ent.map_err(|e| Error::io("readdir", e))?;
+            let Some(name) = ent.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+            {
+                return Err(Error::Message(format!("refusing to reap {name}")));
+            }
+            let dir = open_dir(&self.jobs, &name)?;
+            let parent = rustix::fs::open(
+                format!("/proc/self/fd/{}", self.jobs.as_raw_fd()),
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| Error::io("dup jobs", e.into()))?;
+            let job = Job {
+                parent,
+                name,
+                dir,
+                path: ent.path(),
+            };
+            let _ = job.kill();
+            job.wait_empty(Duration::from_secs(2))?;
+            job.remove()?;
+        }
+        Ok(())
+    }
+
     pub fn create_job(&self, name: &str, limits: Limits) -> Result<Job, Error> {
         if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
             return Err(Error::Message(format!("bad job name {name}")));
@@ -233,6 +268,30 @@ impl Job {
 
     pub fn kill(&self) -> Result<(), Error> {
         write_at(&self.dir, "cgroup.kill", "1")
+    }
+
+    pub fn oom_kills(&self) -> Result<u32, Error> {
+        let text = read_at(&self.dir, "memory.events")?;
+        for line in text.lines() {
+            if let Some(value) = line.strip_prefix("oom_kill ") {
+                return value
+                    .trim()
+                    .parse()
+                    .map_err(|_| Error::Message(format!("bad memory.events {text}")));
+            }
+        }
+        Ok(0)
+    }
+
+    pub fn memory_peak(&self) -> Result<u64, Error> {
+        let text = read_at(&self.dir, "memory.peak")?;
+        let trimmed = text.trim();
+        if trimmed == "max" {
+            return Ok(u64::MAX);
+        }
+        trimmed
+            .parse()
+            .map_err(|_| Error::Message(format!("bad memory.peak {text}")))
     }
 
     /// Wait until `cgroup.events` says `populated 0`.

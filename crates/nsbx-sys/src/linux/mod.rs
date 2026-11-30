@@ -6,7 +6,8 @@ mod notify;
 mod process;
 
 pub use clone::{
-    Child, CloneFlags, clone3, map_caller, map_ranges, map_slot, ppid, prove_slot_map,
+    Child, CloneFlags, clone3, map_caller, map_ranges, map_ranges_at, map_slot, open_pid_dir, ppid,
+    prove_slot_map, read_proc_file,
 };
 pub use cred::{assume_workload_uid, chown_path, drop_dev_privileges, euid, peer_cred, syscall0};
 pub use fd::{
@@ -20,6 +21,6 @@ pub use mount::{
 };
 pub use notify::Watch;
 pub use process::{
-    ChildExit, FilterInsn, apply_seccomp_filter, die_by_seccomp, fork_process, pidfd_send_signal,
-    set_no_new_privs, wait_child, wait_pidfd,
+    ChildExit, FilterInsn, apply_seccomp_filter, die_by_seccomp, fork_process, pidfd_open,
+    pidfd_pid, pidfd_send_signal, reap_namespace, set_no_new_privs, wait_child, wait_pidfd,
 };

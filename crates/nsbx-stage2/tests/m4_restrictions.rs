@@ -110,8 +110,12 @@ fn isolation_collects_workspace_files() {
     let etc = std::env::temp_dir().join("nsbx-m4-collect-etc");
     let _ = std::fs::remove_dir_all(&etc);
     std::fs::create_dir_all(&etc).expect("etc");
-    std::fs::write(etc.join("passwd"), "root:x:0:0:root:/:/bin/false\n").expect("passwd");
-    let script = "exec(\"open('/workspace/out/note','w').write('hi')\\nopen('/workspace/out/flake.nix','w').write('x')\\n\")";
+    std::fs::write(
+        etc.join("passwd"),
+        "root:x:0:0:root:/:/bin/false\nsecret:x:1:1:SECRET-PASSWD:/:/bin/false\n",
+    )
+    .expect("passwd");
+    let script = "exec(\"import os\\nopen('/workspace/out/note','w').write('hi')\\nopen('/workspace/out/flake.nix','w').write('x')\\ntry:\\n os.symlink('/etc/passwd','/workspace/out/escape')\\n print('SYMLINK_ALLOWED')\\nexcept OSError as e:\\n print('SYMLINK', e.errno)\\n\")";
     let got = run_tail(
         &python,
         &runtime,
@@ -144,6 +148,68 @@ fn isolation_collects_workspace_files() {
         .find(|item| item.path == "out/flake.nix")
         .expect("flake");
     assert!(flake.risk);
+    let leaked = decoded.items.iter().any(|item| {
+        item.path == "out/escape" || item.data.windows(13).any(|w| w == b"SECRET-PASSWD")
+    });
+    assert!(!leaked, "collected the symlink target");
+    if got.stdout.contains("SYMLINK_ALLOWED") {
+        assert!(
+            decoded.items.iter().all(|item| item.path != "out/escape"),
+            "an allowed symlink was returned as an artefact"
+        );
+    } else {
+        assert!(
+            got.stdout.contains("SYMLINK 38") || got.stdout.contains("SYMLINK 1"),
+            "symlink was neither blocked nor created: {}",
+            got.stdout
+        );
+    }
+}
+
+#[test]
+fn host_canary_is_not_readable_or_writable() {
+    if skip_or_delegate() {
+        return;
+    }
+    let python = real_path("python3");
+    let runtime = store_root(&python);
+    let closure = store_closure(&python);
+    let etc = std::env::temp_dir().join("nsbx-m4-canary-etc");
+    let _ = std::fs::remove_dir_all(&etc);
+    std::fs::create_dir_all(&etc).expect("etc");
+    std::fs::write(etc.join("passwd"), "root:x:0:0:root:/:/bin/false\n").expect("passwd");
+    let token = format!("nsbx-canary-{}", std::process::id());
+    let canary = std::env::temp_dir().join(format!("nsbx-host-{token}"));
+    std::fs::write(&canary, token.as_bytes()).expect("canary");
+    let path = canary.display().to_string();
+    let script = format!(
+        "p='{path}'; print('RAN'); exec(\"try:\\n open(p,'a').write(b'pwned')\\n print('WROTE')\\nexcept OSError as e:\\n print('NOWRITE', e.errno)\\ntry:\\n print(open(p).read())\\nexcept OSError as e:\\n print('NOREAD', e.errno)\\nimport os\\nos.symlink(p,'/workspace/link')\\ntry:\\n print(open('/workspace/link').read())\\nexcept OSError as e:\\n print('LINKDENIED', e.errno)\\n\")"
+    );
+    let got = run(&python, &runtime, &closure, &etc, "python", &[&script]);
+    let host_after = std::fs::read(&canary).expect("canary still there");
+    let _ = std::fs::remove_file(&canary);
+    assert!(
+        got.stdout.contains("RAN"),
+        "workload did not execute (this is not a pass)\nexit {:?} stdout {:?} stderr {} report {}",
+        got.exit,
+        got.stdout,
+        got.stderr,
+        got.report
+    );
+    assert!(
+        !got.stdout.contains(&token),
+        "host canary leaked into the sandbox: {}",
+        got.stdout
+    );
+    assert!(
+        !got.stdout.contains("WROTE"),
+        "sandbox wrote the host canary path: {}",
+        got.stdout
+    );
+    assert_eq!(
+        host_after, token.as_bytes(),
+        "host canary bytes changed"
+    );
 }
 
 #[test]

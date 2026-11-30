@@ -327,6 +327,7 @@ dependencies = [
  "nsbx-policy",
  "nsbx-proto",
  "nsbx-sys",
+ "rustix",
  "seccompiler",
 ]
 

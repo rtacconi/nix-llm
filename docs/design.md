@@ -6,7 +6,7 @@ network, IPC, UTS and cgroup namespaces; cgroup v2; Landlock; seccomp-BPF; and
 pidfds. Runtimes are immutable and built with Nix. Agents call a small asyncio
 Python service.
 
-**Status:** design complete; implementation not started (see §18).
+**Status:** design complete. The namespace backend is implemented (see the README status table). The microVM backend is not; [microvm.md](microvm.md) lists the outstanding work. Do not treat the namespace backend as equivalent to a separate kernel.
 
 **Companion documents:**
 - [literature-review.md](literature-review.md): 19 papers, cited here as [Ln].
