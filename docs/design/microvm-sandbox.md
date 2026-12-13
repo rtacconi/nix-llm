@@ -599,7 +599,7 @@ It does not skip. Each probe has its positive control and benign twin, as
 
 ### Docs
 
-41. **Review** After tests 1–39 pass in CI: update the README status row,
+41. **Review** After tests 1–39 pass in the GitHub Actions workflows (§5): update the README status row,
     `docs/microvm.md` ("Not done") and design.md §3 (the backend table names
     Firecracker) in the same PR. Until then the README keeps saying "Not
     implemented".
@@ -614,31 +614,76 @@ It does not skip. Each probe has its positive control and benign twin, as
 |---|----------|
 | Q1 | **Firecracker** is the VMM, run with `--no-api` and its own per-thread seccomp, without the `jailer`. design.md §3 (backend table and hardening list) and R30 are updated to say Firecracker in the PR that ships this backend (test 41). |
 | Q2 | `/dev/kvm` stays at the systemd default (0666, group `kvm`). The module asserts it. idmap's contract is not widened. |
-| Q3 | The CI runner gets nested KVM, and `checks.microvm` requires it by name. See "CI runner change" below. |
+| Q3 | CI lives in the repository as GitHub Actions. Hosted runners run check, build and the existing kernel VM test. A self-hosted `nested-kvm` runner runs the microVM check, and never for fork PRs. See "CI in the repository" below. |
 | Q7 | A failed microVM startup check refuses the whole supervisor start. Losing KVM at runtime degrades only microVM (§3.8). |
 
-#### CI runner change (part of the implementation)
+#### CI in the repository: GitHub Actions (part of the implementation)
 
-The self-hosted KVM runner (design §15.5, `integration-vm`) is changed as follows:
+The repository has no CI today. The implementation adds it under
+`.github/workflows/`. Stage names follow design §15.5. Every job runs `nix`
+from the flake, so CI and local runs execute the same derivations.
 
-1. **Host:** enable nested virtualisation for the CPU vendor:
-   `boot.extraModprobeConfig = "options kvm_amd nested=1"` (or `kvm_intel
-   nested=1`). The current runner already reports
+**Common to every workflow:**
+- `permissions: contents: read` at the top level. No secrets are used, and no
+  job has write tokens.
+- Third-party actions are pinned by full commit SHA: `actions/checkout` and
+  one Nix installer action (`cachix/install-nix-action`), with flakes enabled
+  via `extra_nix_config`.
+- `concurrency` groups on `${{ github.workflow }}-${{ github.ref }}` with
+  cancel-in-progress for pull requests.
+- No step uses `continue-on-error`. A job that cannot get KVM fails; it does
+  not skip (design §14.1).
+
+**`ci.yml`**: on `pull_request`, and `push` to `main`. GitHub-hosted
+`ubuntu-latest`.
+
+| Job | Contents |
+|-----|----------|
+| `check` | `nix flake check --no-build`, then the existing non-VM checks: fmt, clippy `-D warnings`, `cargo test --workspace`, and the Python check (ruff, mypy, pytest). Built with `nix build .#checks.x86_64-linux.<name>`, the same derivations `nix flake check` uses |
+| `build` | `nix build .#nsbx .#python-compute .#cli-text`, plus `.#nsbx-guest-kernel .#python-compute-vm-guest` with `--rebuild` for the reproducibility tests (10, 11, 12) |
+| `vm-kernels` | Enables KVM on the hosted runner (a udev rule giving `/dev/kvm` mode 0666, which GitHub documents for Linux runners), then builds `checks.x86_64-linux.kernels`, the existing M6 three-kernel NixOS test. This is a two-level nest (runner VM → NixOS test VM) |
+
+**`microvm.yml`**: `checks.x86_64-linux.microvm` needs three levels (runner →
+NixOS test VM → Firecracker). GitHub-hosted runners do not guarantee nested
+KVM inside their VM, so this check runs on a self-hosted runner:
+- `runs-on: [self-hosted, linux, x64, nested-kvm]`.
+- Triggers: `push` to `main`, `workflow_dispatch`, and `pull_request` only
+  when the PR has the label `run-microvm` **and** comes from this repository
+  (`github.event.pull_request.head.repo.full_name == github.repository`). The
+  repository is public, and a self-hosted runner must never run code from a
+  fork.
+- The job builds `checks.x86_64-linux.microvm`, which runs tests 13–37, and
+  uploads the NixOS test log as an artefact.
+- `timeout-minutes` is set. A run that times out counts as failed.
+
+**`nightly.yml`**: on `schedule` and `workflow_dispatch`, on the self-hosted
+runner. It runs the microVM check against `nixpkgs` updated in a scratch
+checkout (`nix flake update --output-lock-file`), as the first half of the pin
+bump watcher (Q6). It also runs B1, B4 and B10 (test 40) and uploads the
+benchmark JSON. It never commits or opens PRs.
+
+**Self-hosted runner setup** (documented in a new `docs/ci.md`, which the
+README links to):
+1. The runner host is NixOS with nested virtualisation:
+   `boot.extraModprobeConfig = "options kvm_amd nested=1"` (or `kvm_intel`).
+   The current candidate host already reports
    `/sys/module/kvm_amd/parameters/nested = 1`.
-2. **Nix:** add the feature to the builder:
+2. Nix advertises the feature:
    `nix.settings.system-features = [ "nixos-test" "benchmark" "big-parallel"
-   "kvm" "nested-kvm" ]`. Today the runner advertises everything but
-   `nested-kvm`.
-3. **Flake:** `checks.x86_64-linux.microvm` sets `requiredSystemFeatures = [
-   "kvm" "nixos-test" "nested-kvm" ]`, and the test node sets
-   `virtualisation.qemu.options = [ "-cpu host" ]` so the guest node sees
-   SVM/VMX. Its first test step asserts that `/dev/kvm` exists in the node and
-   fails otherwise.
-4. **Repo:** a short "CI runner requirements" section in the README lists
-   items 1–2, so a new runner can be set up from the repository alone.
+   "kvm" "nested-kvm" ]`. The candidate host lacks only `nested-kvm`.
+3. The runner is registered to `rtacconi/nix-llm` with the labels
+   `self-hosted, linux, x64, nested-kvm`, through
+   `services.github-runners.<name>` with `ephemeral = true` and a dedicated
+   user that is not in `wheel`.
+4. In repository settings, "Require approval for all outside collaborators"
+   is on for workflows.
 
-A builder without `nested-kvm` cannot schedule the check, and Nix fails the
-build. It is never skipped (design §14.1).
+**Flake side:** `checks.x86_64-linux.microvm` sets `requiredSystemFeatures = [
+"kvm" "nixos-test" "nested-kvm" ]`, and the test node sets
+`virtualisation.qemu.options = [ "-cpu host" ]` so it sees SVM/VMX. Its first
+step asserts that `/dev/kvm` exists in the node. A builder without
+`nested-kvm` cannot schedule the check, so it fails instead of passing
+silently.
 
 ### Still open
 
