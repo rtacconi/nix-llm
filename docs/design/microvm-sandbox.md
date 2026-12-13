@@ -130,8 +130,8 @@ Flake outputs:
 - `packages.x86_64-linux.nsbx-guest-kernel`
 - `packages.x86_64-linux.<runtime>-guest` for each microVM runtime
 - `checks.x86_64-linux.microvm`, the NixOS VM test in §4. It needs
-  `requiredSystemFeatures = [ "kvm" "nixos-test" ]` and nested KVM. If nested
-  KVM is missing, the check **fails** (design §14.1).
+  `requiredSystemFeatures = [ "kvm" "nixos-test" "nested-kvm" ]` (§5, CI
+  runner change). A builder without it fails the check (design §14.1).
 
 The default runtimes `python-compute` and `cli-text` remain namespace
 profiles. A new `python-compute-vm` profile and runtime are added for tests
@@ -208,7 +208,7 @@ When enabled, the module:
 - asserts that `virtualisation.kvm` or the `kvm-intel`/`kvm-amd` module is
   available on x86_64;
 - keeps `/dev/kvm` at the systemd default (0666, group `kvm`) and asserts that
-  no other rule changes it (see Q2);
+  no other rule changes it (Q2, resolved);
 - passes `--microvm --vm-dir … --vcpus-max …` to the supervisor unit;
 - adds `vmDir` to the unit's `RuntimeDirectory=` so systemd removes it on stop.
 
@@ -269,7 +269,7 @@ the check (V6, F18):
 
 Namespace profiles do not depend on these checks. Still, one failed microVM
 check refuses the whole start, not just the microVM profiles: the operator
-asked for microVM explicitly (see Q7).
+asked for microVM explicitly (Q7, resolved).
 
 ### 3.3 Job setup (microVM)
 
@@ -608,15 +608,45 @@ It does not skip. Each probe has its positive control and benign twin, as
 
 ## 5. Open questions
 
+### Resolved (2026-12-13)
+
+| # | Decision |
+|---|----------|
+| Q1 | **Firecracker** is the VMM, run with `--no-api` and its own per-thread seccomp, without the `jailer`. design.md §3 (backend table and hardening list) and R30 are updated to say Firecracker in the PR that ships this backend (test 41). |
+| Q2 | `/dev/kvm` stays at the systemd default (0666, group `kvm`). The module asserts it. idmap's contract is not widened. |
+| Q3 | The CI runner gets nested KVM, and `checks.microvm` requires it by name. See "CI runner change" below. |
+| Q7 | A failed microVM startup check refuses the whole supervisor start. Losing KVM at runtime degrades only microVM (§3.8). |
+
+#### CI runner change (part of the implementation)
+
+The self-hosted KVM runner (design §15.5, `integration-vm`) is changed as follows:
+
+1. **Host:** enable nested virtualisation for the CPU vendor:
+   `boot.extraModprobeConfig = "options kvm_amd nested=1"` (or `kvm_intel
+   nested=1`). The current runner already reports
+   `/sys/module/kvm_amd/parameters/nested = 1`.
+2. **Nix:** add the feature to the builder:
+   `nix.settings.system-features = [ "nixos-test" "benchmark" "big-parallel"
+   "kvm" "nested-kvm" ]`. Today the runner advertises everything but
+   `nested-kvm`.
+3. **Flake:** `checks.x86_64-linux.microvm` sets `requiredSystemFeatures = [
+   "kvm" "nixos-test" "nested-kvm" ]`, and the test node sets
+   `virtualisation.qemu.options = [ "-cpu host" ]` so the guest node sees
+   SVM/VMX. Its first test step asserts that `/dev/kvm` exists in the node and
+   fails otherwise.
+4. **Repo:** a short "CI runner requirements" section in the README lists
+   items 1–2, so a new runner can be set up from the repository alone.
+
+A builder without `nested-kvm` cannot schedule the check, and Nix fails the
+build. It is never skipped (design §14.1).
+
+### Still open
+
 | # | Question | Default taken in this design |
 |---|----------|------------------------------|
-| Q1 | **VMM: Firecracker or Cloud Hypervisor?** design.md §3 names Cloud Hypervisor, and microvm.md names Firecracker. | **Firecracker.** It has a smaller device model and per-thread seccomp built in, it runs with no API socket (`--no-api`), and vsock is a host Unix socket, so the jail needs no `AF_VSOCK`. The `jailer` is not used (it needs root). design.md §3 and R30 must be updated to match. Please confirm. |
-| Q2 | **`/dev/kvm` access.** The jailed VMM runs as the slot's mapped UID. It can open `/dev/kvm` only if the node is 0666 (the systemd default) or if the jail's GID map includes the `kvm` group, which idmap does not do today. | Rely on the 0666 default and assert it in the module. The alternative, mapping the `kvm` GID through idmap, widens idmap's contract (TB3) and needs its own review. |
-| Q3 | **CI runner with nested KVM.** `checks.microvm` needs it. Is there a self-hosted runner that has it, and should the check need a custom system feature (for example `nested-kvm`) so that other builders fail fast? | Add `nested-kvm` to `requiredSystemFeatures` and document how to enable it on the builder. |
 | Q4 | **microvm.nix.** Should the guest be built with the `microvm.nix` flake instead of hand-written derivations? | No. It targets full NixOS guests with systemd, while this guest's init is stage 2. It would also add a flake input. Revisit if the guest needs more than stage 2. |
 | Q5 | **aarch64.** Firecracker on aarch64 needs a PE `Image` kernel and has different device details. | x86_64 only. The flake outputs are guarded by system. |
 | Q6 | **Guest kernel line and bump policy.** Which kernel series? How are the advisory watcher and the pin-bump automation (R30, §15.5 nightly) wired? | `linuxPackages_6_12` (LTS), bumped with nixpkgs. The watcher is a follow-up task, tracked in the PR. |
-| Q7 | **A failed microVM startup check: refuse to start, or disable only the microVM profiles?** F18 allows disabling optional profiles. | Refuse to start, because the operator enabled microVM explicitly. A runtime loss of KVM (§3.8) degrades microVM only. Confirm this split. |
 | Q8 | **Which memory peak is reported.** Guest peak, host peak, or both? | Guest peak when there is an exit record, otherwise host peak, plus a flag. Adding a second field would be a larger schema change. |
 | Q9 | **Entropy in the guest.** With no virtio-rng, the guest depends on RDRAND and jitter entropy for `getrandom`. Is that acceptable for Python workloads at early boot? | Accept, and check in test 17 that `python3 -c 'import os; os.urandom(16)'` does not block. Add Firecracker's entropy device only if it does. |
 | Q10 | **Experiment E14** (new): can Firecracker run with the slot UID map, the Landlock rules and the `vmm` seccomp filter from §3.3, and what is the conformance trace for the outer filter? | Run it before writing the jail code. The `vmm.toml` seccomp source comes from its trace. |
