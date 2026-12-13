@@ -180,10 +180,7 @@ impl Layout {
             let Some(name) = ent.file_name().to_str().map(str::to_string) else {
                 continue;
             };
-            if !name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-')
-            {
+            if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
                 return Err(Error::Message(format!("refusing to reap {name}")));
             }
             let dir = open_dir(&self.jobs, &name)?;

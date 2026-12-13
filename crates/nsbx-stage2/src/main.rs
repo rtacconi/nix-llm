@@ -1,7 +1,9 @@
 //! Stage 2. `hold` is the M2 census. `setup` builds the filesystem and execs.
 
 mod collect;
+mod guest;
 mod setup;
+mod vmm;
 
 use std::ffi::CString;
 
@@ -10,6 +12,8 @@ use setup::Spec;
 fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("setup") => setup_main(),
+        Some("vmm") => vmm::run(),
+        Some("guest") => guest::run(),
         Some("hold") => hold(),
         _ => hold(),
     }
@@ -175,7 +179,7 @@ fn read_spec() -> Result<Spec, String> {
     parse_spec(&text)
 }
 
-fn parse_spec(text: &str) -> Result<Spec, String> {
+pub(crate) fn parse_spec(text: &str) -> Result<Spec, String> {
     let mut lines = text.lines();
     let runtime = expect(&mut lines, "runtime")?;
     let etc = expect(&mut lines, "etc")?;

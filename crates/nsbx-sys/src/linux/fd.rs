@@ -33,6 +33,72 @@ pub fn open_opath(path: &CStr) -> Result<OwnedFd, Error> {
         .map_err(|e| Error::from_io("open", e.into()))
 }
 
+/// `open(path, O_RDWR | O_CLOEXEC)`, for device nodes like `/dev/kvm`.
+pub fn open_rw(path: &CStr) -> Result<OwnedFd, Error> {
+    rustix::fs::open(path, OFlags::RDWR | OFlags::CLOEXEC, Mode::empty())
+        .map_err(|e| Error::from_io("open", e.into()))
+}
+
+/// Raw `ioctl`. `request` is a `_IO`/`_IOR`/`_IOW` command word; `arg` is the
+/// third argument (a pointer or an integer in a register). Returns the value on
+/// success.
+pub fn ioctl(fd: RawFd, request: u64, arg: u64) -> Result<i64, Error> {
+    // SAFETY: `fd` is caller-owned and `request`/`arg` are passed through to the
+    // kernel. The caller asserts the command matches `fd`'s device.
+    let rc = unsafe { libc::syscall(libc::SYS_ioctl, fd, request, arg) };
+    if rc < 0 {
+        Err(Error::last("ioctl"))
+    } else {
+        Ok(rc)
+    }
+}
+
+/// `AF_VSOCK` is 40 on Linux and not exposed by the `libc` crate everywhere.
+pub const AF_VSOCK: i32 = 40;
+
+/// `struct sockaddr_vm`: family, reserved, big-endian port and cid, then zero
+/// padding to `sizeof(struct sockaddr)` (16 bytes).
+#[repr(C)]
+pub struct SockAddrVm {
+    pub family: u16,
+    pub reserved: u16,
+    pub port: u32,
+    pub cid: u32,
+    pub zero: [u8; 4],
+}
+
+/// Connect a stream socket to `(cid, port)` in the vsock address family. The
+/// port and cid are stored big-endian, as the kernel expects.
+pub fn vsock_connect(cid: u32, port: u32) -> Result<OwnedFd, Error> {
+    // SAFETY: `socket(AF_VSOCK, SOCK_STREAM, 0)` returns a fresh owned fd.
+    let fd = unsafe { libc::socket(AF_VSOCK, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(Error::last("vsock socket"));
+    }
+    let addr = SockAddrVm {
+        family: AF_VSOCK as u16,
+        reserved: 0,
+        port: port.to_be(),
+        cid: cid.to_be(),
+        zero: [0; 4],
+    };
+    // SAFETY: `addr` is a valid sockaddr_vm and `fd` is a fresh socket.
+    let rc = unsafe {
+        libc::connect(
+            fd,
+            std::ptr::from_ref(&addr).cast(),
+            std::mem::size_of::<SockAddrVm>() as u32,
+        )
+    };
+    if rc < 0 {
+        // SAFETY: close the socket we just created before returning the error.
+        unsafe { libc::close(fd) };
+        return Err(Error::last("vsock connect"));
+    }
+    // SAFETY: `fd` is a fresh socket we own.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
 pub fn pipe() -> Result<(OwnedFd, OwnedFd), Error> {
     let mut fds = [-1; 2];
     // SAFETY: pipe2 writes two new fds into `fds`. CLOEXEC keeps them out of exec
@@ -126,6 +192,16 @@ pub fn close_range(first: u32, last: u32) -> Result<(), Error> {
     let rc = unsafe { libc::syscall(libc::SYS_close_range, first, last, 0u32) };
     if rc < 0 {
         Err(Error::last("close_range"))
+    } else {
+        Ok(())
+    }
+}
+
+pub fn close_fd(fd: RawFd) -> Result<(), Error> {
+    // SAFETY: `fd` is a caller-owned descriptor to release.
+    let rc = unsafe { libc::close(fd) };
+    if rc < 0 {
+        Err(Error::last("close"))
     } else {
         Ok(())
     }

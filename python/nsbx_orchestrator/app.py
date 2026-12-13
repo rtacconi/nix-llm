@@ -133,17 +133,24 @@ def create_app(jobs: JobManager, auth: TokenAuth, policy: Policy) -> Starlette:
         name = request.path_params["name"]
         if name not in visible_profiles(principal):
             return _problem(404, "not_found", "no such profile for this principal")
-        return JSONResponse(json.loads(policy.environment(name)))
+        env = json.loads(policy.environment(name))
+        # `implemented.microvm` is true only when the profile is a microVM
+        # profile AND the supervisor reported `microvm: true` (design §2.7).
+        microvm_ready = bool(jobs.features.get("microvm")) if jobs.connected else False
+        if env.get("implemented", {}).get("microvm"):
+            env["implemented"]["microvm"] = microvm_ready
+        return JSONResponse(env)
 
     async def health(request: Request) -> Response:
         status = 200 if jobs.connected else 503
+        microvm = bool(jobs.features.get("microvm")) if jobs.connected else False
         return JSONResponse(
             {
                 "supervisor_connected": jobs.connected,
                 "features": {
                     "namespace": True,
                     "egress_proxy": False,
-                    "microvm": False,
+                    "microvm": microvm,
                 },
             },
             status_code=status,

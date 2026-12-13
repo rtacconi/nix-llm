@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::caps::{DomainSet, LimitCap, Limits, NetworkMode, valid_domain};
 use crate::env;
 use crate::path::RelPath;
-use crate::profile::{Profile, WriteBack};
+use crate::profile::{Backend, Profile, WriteBack};
 
 pub const MAX_ARGS: usize = 256;
 pub const MAX_ARG_BYTES: usize = 4096;
@@ -228,7 +228,7 @@ pub fn narrow(
         u64::from(allowed.pids),
         u64::from(defaults.pids),
     )?;
-    let limits = Limits {
+    let mut limits = Limits {
         wall_ms: pick_limit(
             "wall_ms",
             req.limits.wall_ms,
@@ -254,6 +254,20 @@ pub fn narrow(
     // not shrink memory below what the profile's storage needs.
     let s = profile.storage;
     let storage_floor = s.storage_floor();
+    if profile.backend == Backend::Microvm {
+        // Firecracker takes memory in MiB. Rounding down can never widen a
+        // limit, so the numeric Kani proof still holds (design §2.2).
+        limits.memory_bytes = limits.memory_bytes / crate::profile::MIB * crate::profile::MIB;
+        if limits.memory_bytes < storage_floor {
+            return Err(deny(
+                "memory_below_floor",
+                "limits.memory_bytes",
+                Some(limits.memory_bytes.to_string()),
+                Some(format!(">= {storage_floor}")),
+                "a microvm profile rounds memory down to a whole MiB; raise it above the storage floor",
+            ));
+        }
+    }
     if limits.memory_bytes < storage_floor {
         return Err(deny(
             "memory_below_storage",

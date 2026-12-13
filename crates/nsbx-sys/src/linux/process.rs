@@ -28,7 +28,10 @@ pub fn pidfd_pid(pidfd: BorrowedFd<'_>) -> Result<i32, Error> {
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("Pid:") {
             return rest.trim().parse::<i32>().map_err(|_| {
-                Error::from_io("fdinfo", std::io::Error::other(format!("bad Pid line {line}")))
+                Error::from_io(
+                    "fdinfo",
+                    std::io::Error::other(format!("bad Pid line {line}")),
+                )
             });
         }
     }
@@ -179,6 +182,30 @@ pub fn set_no_new_privs() -> Result<(), Error> {
     let rc = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
     if rc < 0 {
         Err(Error::last("PR_SET_NO_NEW_PRIVS"))
+    } else {
+        Ok(())
+    }
+}
+
+/// `reboot(LINUX_REBOOT_CMD_RESTART)` from guest stage 2. With `reboot=k` on
+/// the kernel command line, Firecracker exits on the guest reset.
+pub fn reboot_restart() -> Result<(), Error> {
+    const LINUX_REBOOT_MAGIC1: u32 = 0xfee1_dead;
+    const LINUX_REBOOT_MAGIC2: u32 = 672_274_793;
+    const LINUX_REBOOT_CMD_RESTART: u32 = 0x0123_4567;
+    // SAFETY: the magic values are the documented reboot ABI. This only resets
+    // the guest (the caller runs as PID 1 inside the microVM).
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_reboot,
+            LINUX_REBOOT_MAGIC1,
+            LINUX_REBOOT_MAGIC2,
+            LINUX_REBOOT_CMD_RESTART,
+            0,
+        )
+    };
+    if rc < 0 {
+        Err(Error::last("reboot"))
     } else {
         Ok(())
     }

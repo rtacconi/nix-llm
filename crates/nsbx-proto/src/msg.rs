@@ -143,6 +143,27 @@ pub enum TerminationReason {
     SupervisorUnavailable,
 }
 
+/// The backend a job ran on. Added to `ResultV1`; an older payload without the
+/// field decodes as `Namespace` (design §2.6).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Backend {
+    #[default]
+    Namespace,
+    Microvm,
+}
+
+/// Where `memory_peak_bytes` came from: the guest's own exit record, or the
+/// host cgroup peak (design §3.7, Q8). An older payload without the field
+/// decodes as `Host`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeakSource {
+    #[default]
+    Host,
+    Guest,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Cleanup {
@@ -182,6 +203,10 @@ pub struct ResultV1 {
     pub runtime: String,
     pub policy_hash: String,
     pub insecure_dev_mode: bool,
+    #[serde(default)]
+    pub backend: Backend,
+    #[serde(default)]
+    pub memory_peak_source: PeakSource,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -384,5 +409,20 @@ mod tests {
     fn reasons_serialise_snake_case() {
         let s = serde_json::to_string(&TerminationReason::SandboxDied).unwrap();
         assert_eq!(s, r#""sandbox_died""#);
+    }
+
+    #[test]
+    fn result_backend_round_trips_and_defaults_to_namespace() {
+        // New payloads carry `backend` and `memory_peak_source`.
+        let with = r#"{"job_id":"00000000-0000-0000-0000-000000000001","reason":"exited","exit_code":0,"wall_ms":1,"cpu_user_us":0,"cpu_sys_us":0,"memory_peak_bytes":0,"oom_kills":0,"pids_limit_hits":0,"stdout_bytes":0,"stderr_bytes":0,"output_truncated":false,"artifacts":[],"cleanup":"ok","runtime":"/nix/store/x","policy_hash":"h","insecure_dev_mode":false,"backend":"microvm","memory_peak_source":"guest"}"#;
+        let r: ResultV1 = serde_json::from_str(with).unwrap();
+        assert_eq!(r.backend, Backend::Microvm);
+        assert_eq!(r.memory_peak_source, PeakSource::Guest);
+
+        // An old payload without the fields decodes as namespace / host.
+        let old = r#"{"job_id":"00000000-0000-0000-0000-000000000001","reason":"exited","exit_code":0,"wall_ms":1,"cpu_user_us":0,"cpu_sys_us":0,"memory_peak_bytes":0,"oom_kills":0,"pids_limit_hits":0,"stdout_bytes":0,"stderr_bytes":0,"output_truncated":false,"artifacts":[],"cleanup":"ok","runtime":"/nix/store/x","policy_hash":"h","insecure_dev_mode":false}"#;
+        let r: ResultV1 = serde_json::from_str(old).unwrap();
+        assert_eq!(r.backend, Backend::Namespace);
+        assert_eq!(r.memory_peak_source, PeakSource::Host);
     }
 }

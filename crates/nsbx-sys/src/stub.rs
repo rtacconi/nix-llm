@@ -89,6 +89,10 @@ pub fn close_range(_first: u32, _last: u32) -> Result<(), Error> {
     no("close_range")
 }
 
+pub fn close_fd(_fd: RawFd) -> Result<(), Error> {
+    no("close")
+}
+
 pub fn chdir(_path: &CStr) -> Result<(), Error> {
     no("chdir")
 }
@@ -99,6 +103,29 @@ pub fn execve(_path: &CStr, _argv: &[impl AsRef<CStr>], _envp: &[impl AsRef<CStr
 
 pub fn open_opath(_path: &CStr) -> Result<OwnedFd, Error> {
     no("open")
+}
+
+pub fn open_rw(_path: &CStr) -> Result<OwnedFd, Error> {
+    no("open")
+}
+
+pub fn ioctl(_fd: RawFd, _request: u64, _arg: u64) -> Result<i64, Error> {
+    no("ioctl")
+}
+
+pub const AF_VSOCK: i32 = 40;
+
+#[repr(C)]
+pub struct SockAddrVm {
+    pub family: u16,
+    pub reserved: u16,
+    pub port: u32,
+    pub cid: u32,
+    pub zero: [u8; 4],
+}
+
+pub fn vsock_connect(_cid: u32, _port: u32) -> Result<OwnedFd, Error> {
+    no("vsock_connect")
 }
 
 pub fn pipe() -> Result<(OwnedFd, OwnedFd), Error> {
@@ -143,6 +170,10 @@ pub struct ChildExit {
 
 pub fn wait_child(_pid: i32) -> Result<ChildExit, Error> {
     no("waitpid")
+}
+
+pub fn reboot_restart() -> Result<(), Error> {
+    no("reboot")
 }
 
 pub fn die_by_seccomp() -> Result<(), Error> {

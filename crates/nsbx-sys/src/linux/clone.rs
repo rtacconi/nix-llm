@@ -188,7 +188,7 @@ pub fn open_pid_dir(pid: i32) -> Result<std::os::fd::OwnedFd, Error> {
         rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
         rustix::fs::Mode::empty(),
     )
-    .map_err(|e| Error::from_io("proc", io::Error::new(io::ErrorKind::Other, e.to_string())))
+    .map_err(|e| Error::from_io("proc", io::Error::other(e.to_string())))
 }
 
 pub fn read_proc_file(dir: std::os::fd::BorrowedFd<'_>, name: &str) -> Result<String, Error> {
@@ -202,12 +202,8 @@ pub fn read_proc_file(dir: std::os::fd::BorrowedFd<'_>, name: &str) -> Result<St
 fn write_proc(dir: std::os::fd::BorrowedFd<'_>, name: &str, body: &str) -> Result<(), Error> {
     let fd = open_proc_file(dir, name, rustix::fs::OFlags::WRONLY)?;
     let mut file = std::fs::File::from(fd);
-    std::io::Write::write_all(&mut file, body.as_bytes()).map_err(|e| {
-        Error::from_io(
-            "uid map",
-            io::Error::new(e.kind(), format!("{name}: {e}")),
-        )
-    })
+    std::io::Write::write_all(&mut file, body.as_bytes())
+        .map_err(|e| Error::from_io("uid map", io::Error::new(e.kind(), format!("{name}: {e}"))))
 }
 
 fn open_proc_file(
@@ -217,8 +213,13 @@ fn open_proc_file(
 ) -> Result<std::os::fd::OwnedFd, Error> {
     let c = std::ffi::CString::new(name)
         .map_err(|_| Error::from_io("proc", io::Error::other("interior nul")))?;
-    rustix::fs::openat(dir, &c, flags | rustix::fs::OFlags::CLOEXEC, rustix::fs::Mode::empty())
-        .map_err(|e| Error::from_io("proc", io::Error::new(io::ErrorKind::Other, format!("{name}: {e}"))))
+    rustix::fs::openat(
+        dir,
+        &c,
+        flags | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|e| Error::from_io("proc", io::Error::other(format!("{name}: {e}"))))
 }
 
 /// Root-only check that a two-range map is what the child observes.

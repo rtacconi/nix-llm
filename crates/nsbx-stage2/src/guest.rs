@@ -1,0 +1,275 @@
+//! Stage 2 in guest mode: PID 1 inside the microVM (design §3.5). There is no
+//! user namespace here (the guest kernel has `USER_NS=n`); stage 2 is real root
+//! in the guest and drops to uid 1000 for the workload.
+
+use std::ffi::CString;
+use std::os::fd::AsRawFd;
+
+use crate::setup::Spec;
+use nsbx_sys::Error;
+
+const SPEC_CAP: usize = 1024 * 1024;
+const VSOCK_CID: u32 = 2;
+const STATUS_PORT: u32 = 1024;
+const STDOUT_PORT: u32 = 1025;
+const STDERR_PORT: u32 = 1026;
+
+pub fn run() {
+    let spec = match read_spec() {
+        Ok(spec) => spec,
+        Err(err) => fail_setup(&err),
+    };
+    if let Err(err) = main_(spec) {
+        fail_setup(&err.to_string());
+    }
+}
+
+fn main_(spec: Spec) -> Result<(), Error> {
+    mount_guest(&spec)?;
+    if nsbx_sys::landlock_abi()? < 3 {
+        return Err(Error::from_io(
+            "features",
+            std::io::Error::other("Landlock ABI is below 3"),
+        ));
+    }
+    // Connect the three vsock ports. The status connection carries the setup
+    // record first and the exit record last; stdout/stderr are the workload's.
+    let status = nsbx_sys::vsock_connect(VSOCK_CID, STATUS_PORT)?;
+    let stdout = nsbx_sys::vsock_connect(VSOCK_CID, STDOUT_PORT)?;
+    let stderr = nsbx_sys::vsock_connect(VSOCK_CID, STDERR_PORT)?;
+    // Compile the workload seccomp from the baked sources before any drop.
+    let programs = compile_profile(&spec)?;
+    write_all(status.as_raw_fd(), b"{\"setup\":true}\n")?;
+
+    let pid = nsbx_sys::fork_process()?;
+    if pid == 0 {
+        return child(spec, programs, stdout.as_raw_fd(), stderr.as_raw_fd());
+    }
+
+    // Init: reap the workload, then collect and report.
+    let waited = nsbx_sys::wait_child(pid).unwrap_or(nsbx_sys::ChildExit {
+        code: None,
+        signal: None,
+    });
+    let _ = nsbx_sys::reap_namespace();
+    let items = crate::collect::gather(&spec.collect);
+    let code = waited.code.unwrap_or(99);
+    let signal = waited.signal;
+    let mut line = String::from("{");
+    line.push_str(&format!("\"exit\":{code},"));
+    if let Some(sig) = signal {
+        line.push_str(&format!("\"signal\":{sig},"));
+    }
+    line.push_str("\"oom\":false,\"memory_peak_bytes\":0,");
+    line.push_str("\"artifacts\":[");
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            line.push(',');
+        }
+        let hex: String = item.sha256.iter().map(|b| format!("{b:02x}")).collect();
+        let risk = if item.risk { "true" } else { "false" };
+        line.push_str(&format!(
+            "{{\"path\":\"{}\",\"size\":{},\"sha256\":\"{hex}\",\"host_executable_risk\":{risk}}}",
+            item.path, item.size
+        ));
+    }
+    line.push_str("]}\n");
+    write_all(status.as_raw_fd(), line.as_bytes())?;
+    // `reboot=k` on the command line makes Firecracker exit on the reset.
+    let _ = reboot();
+    Ok(())
+}
+
+/// The workload child: drop to uid 1000, clear caps, set NNP, Landlock, then
+/// the profile seccomp, then exec with stdout/stderr on the vsock sockets.
+fn child(
+    spec: Spec,
+    programs: Vec<seccompiler::BpfProgram>,
+    stdout: i32,
+    stderr: i32,
+) -> Result<(), Error> {
+    let _ = nsbx_sys::dup2(stdout, 1);
+    let _ = nsbx_sys::dup2(stderr, 2);
+    if spec.production {
+        nsbx_sys::assume_workload_uid()?;
+    } else {
+        nsbx_sys::drop_dev_privileges()?;
+    }
+    nsbx_sys::set_no_new_privs()?;
+    apply_landlock(&spec)?;
+    for prog in &programs {
+        let insns: Vec<nsbx_sys::FilterInsn> = prog
+            .iter()
+            .map(|insn| nsbx_sys::FilterInsn {
+                code: insn.code,
+                jt: insn.jt,
+                jf: insn.jf,
+                k: insn.k,
+            })
+            .collect();
+        nsbx_sys::apply_seccomp_filter(&insns)?;
+    }
+    let env = [
+        CString::new("PATH=/bin").expect("env"),
+        CString::new("HOME=/tmp").expect("env"),
+        CString::new("LANG=C").expect("env"),
+    ];
+    let _ = nsbx_sys::close_range(3, u32::MAX);
+    let Some(path) = spec.argv.first() else {
+        return Err(Error::from_io("exec", std::io::Error::other("empty argv")));
+    };
+    Err(nsbx_sys::execve(path, &spec.argv, &env))
+}
+
+fn mount_guest(_spec: &Spec) -> Result<(), Error> {
+    let mkdir = |p: &str| -> Result<(), Error> {
+        std::fs::create_dir_all(p).map_err(|e| Error::from_io("mkdir", e))
+    };
+    mkdir("/proc")?;
+    nsbx_sys::mount_proc_subset(&c("/proc")?)?;
+    mkdir("/workspace")?;
+    nsbx_sys::mount_tmpfs(&c("/workspace")?, c"size=128m,mode=755")?;
+    mkdir("/tmp")?;
+    nsbx_sys::mount_tmpfs(&c("/tmp")?, c"size=64m,mode=1777")?;
+    mkdir("/dev/shm")?;
+    nsbx_sys::mount_tmpfs(&c("/dev/shm")?, c"size=64m,mode=1777")?;
+    Ok(())
+}
+
+fn compile_profile(spec: &Spec) -> Result<Vec<seccompiler::BpfProgram>, Error> {
+    let Some(profile) = &spec.profile else {
+        return Err(Error::from_io(
+            "seccomp",
+            std::io::Error::other("guest spec has no profile"),
+        ));
+    };
+    let dir = spec.policy_dir.as_deref().unwrap_or("/etc/nsbx/seccomp");
+    let sources = nsbx_policy::bpf::load_sources(std::path::Path::new(dir))
+        .map_err(|e| Error::from_io("seccomp", std::io::Error::other(e.to_string())))?;
+    let resolved = nsbx_policy::seccomp::resolve(profile, &sources)
+        .map_err(|e| Error::from_io("seccomp", std::io::Error::other(e.to_string())))?;
+    nsbx_policy::bpf::compile(&resolved)
+        .map_err(|e| Error::from_io("seccomp", std::io::Error::other(e.to_string())))
+}
+
+fn apply_landlock(spec: &Spec) -> Result<(), Error> {
+    use landlock::{
+        ABI, Access, AccessFs, CompatLevel, Compatible, Ruleset, RulesetAttr, RulesetStatus,
+    };
+    let detected = nsbx_sys::landlock_abi()?;
+    if detected < 3 {
+        return Err(Error::from_io(
+            "landlock",
+            std::io::Error::other(format!("ABI {detected} is below 3")),
+        ));
+    }
+    let abi = if detected >= 6 {
+        ABI::V6
+    } else if detected >= 5 {
+        ABI::V5
+    } else if detected >= 4 {
+        ABI::V4
+    } else {
+        ABI::V3
+    };
+    let fail = |e: &dyn std::fmt::Display| {
+        Error::from_io("landlock", std::io::Error::other(e.to_string()))
+    };
+    let mut ruleset = Ruleset::default()
+        .set_compatibility(CompatLevel::HardRequirement)
+        .handle_access(AccessFs::from_all(abi))
+        .map_err(|e| fail(&e))?
+        .create()
+        .map_err(|e| fail(&e))?;
+    let read_exec = AccessFs::ReadFile | AccessFs::ReadDir | AccessFs::Execute;
+    let read_only = AccessFs::ReadFile | AccessFs::ReadDir;
+    let write = AccessFs::ReadFile
+        | AccessFs::ReadDir
+        | AccessFs::WriteFile
+        | AccessFs::RemoveFile
+        | AccessFs::RemoveDir
+        | AccessFs::MakeDir
+        | AccessFs::MakeReg
+        | AccessFs::Refer
+        | AccessFs::Truncate;
+    let mut workspace = write;
+    if spec.workspace_exec {
+        workspace |= AccessFs::Execute;
+    }
+    let scratch = write | AccessFs::MakeSock;
+    let device = AccessFs::ReadFile | AccessFs::WriteFile;
+    for path in &spec.closure {
+        ruleset = add_rule(ruleset, path, read_exec)?;
+    }
+    ruleset = add_rule(ruleset, "/etc", read_only)?;
+    ruleset = add_rule(ruleset, "/proc", read_only)?;
+    ruleset = add_rule(ruleset, "/workspace", workspace)?;
+    ruleset = add_rule(ruleset, "/tmp", scratch)?;
+    ruleset = add_rule(ruleset, "/dev/shm", scratch)?;
+    for dev in ["null", "zero", "full", "random", "urandom"] {
+        ruleset = add_rule(ruleset, &format!("/dev/{dev}"), device)?;
+    }
+    let status = ruleset.restrict_self().map_err(|e| fail(&e))?;
+    if status.ruleset != RulesetStatus::FullyEnforced || !status.no_new_privs {
+        return Err(Error::from_io(
+            "landlock",
+            std::io::Error::other("ruleset was not fully enforced"),
+        ));
+    }
+    Ok(())
+}
+
+fn add_rule(
+    ruleset: landlock::RulesetCreated,
+    path: &str,
+    access: impl Into<landlock::BitFlags<landlock::AccessFs>>,
+) -> Result<landlock::RulesetCreated, Error> {
+    use landlock::RulesetCreatedAttr;
+    let fd = landlock::PathFd::new(path)
+        .map_err(|e| Error::from_io("landlock", std::io::Error::other(format!("{path}: {e}"))))?;
+    let rule = landlock::PathBeneath::new(fd, access);
+    ruleset
+        .add_rule(rule)
+        .map_err(|e| Error::from_io("landlock", std::io::Error::other(format!("{path}: {e}"))))
+}
+
+fn read_spec() -> Result<Spec, String> {
+    let data = std::fs::read("/dev/vdb").map_err(|e| e.to_string())?;
+    if data.len() > SPEC_CAP {
+        return Err("spec exceeds the size cap".into());
+    }
+    let text = String::from_utf8(data).map_err(|_| "spec is not utf-8".to_string())?;
+    crate::parse_spec(&text)
+}
+
+fn write_all(fd: i32, mut buf: &[u8]) -> Result<(), Error> {
+    while !buf.is_empty() {
+        let n = nsbx_sys::write_fd(fd, buf)?;
+        if n == 0 {
+            return Err(Error::from_io(
+                "write",
+                std::io::Error::other("short write"),
+            ));
+        }
+        buf = &buf[n..];
+    }
+    Ok(())
+}
+
+fn reboot() -> Result<(), Error> {
+    nsbx_sys::reboot_restart()
+}
+
+fn fail_setup(msg: &str) -> ! {
+    // Report a setup failure over vsock if possible, then reset the guest.
+    if let Ok(status) = nsbx_sys::vsock_connect(VSOCK_CID, STATUS_PORT) {
+        let line = format!("{{\"setup\":\"{msg}\"}}\n");
+        let _ = nsbx_sys::write_fd(status.as_raw_fd(), line.as_bytes());
+    }
+    let _ = reboot();
+    std::process::exit(99);
+}
+
+fn c(s: &str) -> Result<CString, Error> {
+    CString::new(s).map_err(|_| Error::from_io("cstr", std::io::Error::other("interior nul")))
+}

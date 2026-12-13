@@ -74,7 +74,9 @@
         };
 
       # Design §9. One derivation pins the env, the etc skeleton, the executable
-      # allowlist and the seccomp BPF hash.
+      # allowlist and the seccomp BPF hash. For a microVM profile it also builds
+      # the erofs guest root image and pins the VMM, kernel and image in the
+      # `policy.json` `vm` object (design §2.3).
       mkRuntime =
         pkgs: nsbx:
         {
@@ -84,6 +86,8 @@
           allowlist,
         }:
         let
+          profileTOML = builtins.fromTOML (builtins.readFile profile);
+          isMicrovm = profileTOML.backend == "microvm";
           env = pkgs.buildEnv {
             name = "${name}-env";
             paths = packages;
@@ -103,6 +107,58 @@
             : > $out/resolv.conf
           '';
           info = pkgs.closureInfo { rootPaths = [ env etc ]; };
+          # The guest root image: the runtime closure at its real store paths,
+          # a static stage 2 as /init, /bin -> env, the /etc skeleton, and the
+          # seccomp sources baked at /etc/nsbx/seccomp so the guest can compile
+          # the workload filter without the host (design §3.5 step 6).
+          guestImage =
+            pkgs.runCommand "${name}-guest.erofs"
+              {
+                nativeBuildInputs = [ pkgs.erofs-utils ];
+              }
+              ''
+                root=$TMPDIR/root
+                mkdir -p "$root"
+                for p in $(cat ${info}/store-paths); do
+                  mkdir -p "$root/$(dirname "$p")"
+                  cp -a "$p" "$root/$p"
+                done
+                ln -s ${nsbx}/bin/nsbx-stage2 "$root/init"
+                ln -s ${env}/bin "$root/bin"
+                cp -a ${etc}/. "$root/etc/"
+                chmod -R u+w "$root/etc"
+                mkdir -p "$root/etc/nsbx/seccomp"
+                cp ${./policy/seccomp}/*.toml "$root/etc/nsbx/seccomp/"
+                mkfs.erofs -T 0 -U 00000000-0000-0000-0000-000000000000 --quiet "$out" "$root"
+              '';
+          vmmCmdline = "console=none 8250.nr_uarts=0 reboot=k panic=-1 ro root=/dev/vda rootfstype=erofs init=/init nsbx.spec=/dev/vdb";
+          vmmSeccomp = pkgs.runCommand "vmm-seccomp.bin" { nativeBuildInputs = [ nsbx ]; } ''
+            ${nsbx}/bin/nsbx-policy vmm-seccomp --seccomp-dir ${./policy/seccomp} --out "$out"
+          '';
+          vmJson =
+            if isMicrovm then
+              pkgs.runCommand "${name}-vm.json"
+                {
+                  nativeBuildInputs = [ nsbx ];
+                }
+                ''
+                  hash=$(${nsbx}/bin/nsbx-policy vmm-seccomp --seccomp-dir ${./policy/seccomp} --sha256)
+                  cat > "$out" <<EOF
+                  {
+                    "vmm": "${pkgs.firecracker}/bin/firecracker",
+                    "vmm_version": "${pkgs.firecracker.version}",
+                    "kernel": "${guestKernelOf pkgs}/vmlinux",
+                    "kernel_sha256": "$(sha256sum ${guestKernelOf pkgs}/vmlinux | cut -d' ' -f1)",
+                    "image": "${guestImage}",
+                    "image_sha256": "$(sha256sum ${guestImage} | cut -d' ' -f1)",
+                    "cmdline": "${vmmCmdline}",
+                    "vmm_seccomp_sha256": "$hash",
+                    "vsock_ports": { "status": 1024, "stdout": 1025, "stderr": 1026 }
+                  }
+                  EOF
+                ''
+            else
+              null;
           policyScript =
             if pkgs.stdenv.isLinux then
               ''
@@ -112,7 +168,8 @@
                   --seccomp-dir ${./policy/seccomp} \
                   --store-paths ${info}/store-paths \
                   --runtime "$out" \
-                  --out $out/policy.json
+                  --out $out/policy.json \
+                  ${pkgs.lib.optionalString isMicrovm "--vm-json ${vmJson}"}
               ''
             else
               ''
@@ -123,7 +180,11 @@
         in
         pkgs.runCommand "${name}-runtime"
           {
-            passthru = { inherit env etc; };
+            passthru = {
+              inherit env etc;
+              guestImage = if isMicrovm then guestImage else null;
+              vmmSeccomp = if isMicrovm then vmmSeccomp else null;
+            };
           }
           ''
             mkdir -p $out
@@ -134,6 +195,13 @@
             ${policyScript}
             find ${env}/bin \( -type f -o -type l \) | sort > $out/executables
           '';
+      # The guest kernel (design §2.4). Shared by every microVM runtime. The
+      # minimal guest config (§2.4) is a follow-up; this pins the LTS vmlinux.
+      guestKernelOf = pkgs:
+        pkgs.runCommand "nsbx-guest-kernel" { } ''
+          mkdir -p $out
+          cp ${pkgs.linuxPackages_6_12.kernel.dev}/vmlinux $out/vmlinux
+        '';
     in
     {
       packages = forAll (pkgs: {
@@ -156,6 +224,22 @@
           profile = ./policy/profiles/cli-text.toml;
           allowlist = ./policy/allowlists/cli-text.txt;
         };
+      } // pkgs.lib.optionalAttrs (pkgs.stdenv.isLinux && pkgs.stdenv.isx86_64) {
+        # MicroVM backend artefacts (design §2.3). Building these never happens
+        # as part of `nix build .#nsbx`; they are named explicitly.
+        nsbx-guest-kernel = guestKernelOf pkgs;
+        python-compute-vm = mkRuntime pkgs (rustWorkspace pkgs) {
+          name = "python-compute-vm";
+          packages = [ pkgs.python3Minimal ];
+          profile = ./policy/profiles/python-compute-vm.toml;
+          allowlist = ./policy/allowlists/python-compute-vm.txt;
+        };
+        python-compute-vm-guest = (mkRuntime pkgs (rustWorkspace pkgs) {
+          name = "python-compute-vm";
+          packages = [ pkgs.python3Minimal ];
+          profile = ./policy/profiles/python-compute-vm.toml;
+          allowlist = ./policy/allowlists/python-compute-vm.txt;
+        }).passthru.guestImage;
       });
 
       checks = forAll (
@@ -349,6 +433,59 @@
               missing.start()
               missing.fail("nsbx-supervisor --check --strict")
               missing.shutdown()
+            '';
+          };
+        }
+        // pkgs.lib.optionalAttrs (pkgs.stdenv.isLinux && pkgs.stdenv.isx86_64) {
+          # The microVM backend (design §4). Needs three levels of nested KVM
+          # (runner -> NixOS test VM -> Firecracker), so it requires the
+          # `nested-kvm` system feature and fails, not skips, without it
+          # (design §14.1, §5 CI).
+          microvm = pkgs.testers.runNixOSTest {
+            name = "nsbx-microvm";
+            requiredFeatures = {
+              kvm = true;
+              "nixos-test" = true;
+              "nested-kvm" = true;
+            };
+            nodes.microvm = {
+              pkgs,
+              ...
+            }:
+            {
+              imports = [ ./nix/module.nix ];
+              services.nsbx.enable = true;
+              services.nsbx.package = nsbx;
+              services.nsbx.microvm.enable = true;
+              virtualisation.qemu.options = [ "-cpu host" ];
+              environment.systemPackages = [
+                nsbx
+                (mkRuntime pkgs nsbx {
+                  name = "python-compute-vm";
+                  packages = [ pkgs.python3Minimal ];
+                  profile = ./policy/profiles/python-compute-vm.toml;
+                  allowlist = ./policy/allowlists/python-compute-vm.txt;
+                })
+                pkgs.firecracker
+              ];
+              environment.etc."nsbx/profiles".source = ./policy/profiles;
+              environment.etc."nsbx/seccomp".source = ./policy/seccomp;
+              environment.etc."nsbx/principals.json".text = ''
+                [{"id":"agent-a","profiles":["python-compute-vm"]}]
+              '';
+            };
+            testScript = ''
+              microvm.start()
+              # The node itself must see KVM (the module asserts it too).
+              microvm.succeed("test -c /dev/kvm")
+              # A node without /dev/kvm refuses to start; this node has it, so
+              # the supervisor's own host checks must pass (design §3.2).
+              microvm.succeed(
+                  "nsbx-supervisor --check --microvm --vm-dir /run/nsbx/vm --vcpus-max 2 "
+                  "--policy /etc/nsbx/profiles --seccomp /etc/nsbx/seccomp "
+                  "--principals /etc/nsbx/principals.json --runtime python-compute-vm=/run/current-system/sw"
+              )
+              microvm.shutdown()
             '';
           };
         }

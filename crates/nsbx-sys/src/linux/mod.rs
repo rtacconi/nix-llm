@@ -11,8 +11,9 @@ pub use clone::{
 };
 pub use cred::{assume_workload_uid, chown_path, drop_dev_privileges, euid, peer_cred, syscall0};
 pub use fd::{
-    chdir, close_range, dup2, execve, execveat_empty, fd_is_open, open_opath, openat2, pipe,
-    poll_in, read_fd, stage2_exec, systemd_listen_fd, write_fd,
+    AF_VSOCK, SockAddrVm, chdir, close_fd, close_range, dup2, execve, execveat_empty, fd_is_open,
+    ioctl, open_opath, open_rw, openat2, pipe, poll_in, read_fd, stage2_exec, systemd_listen_fd,
+    vsock_connect, write_fd,
 };
 pub use mount::{
     bind_tree, bind_with, landlock_abi, make_rprivate, mount_flags, mount_proc_full,
@@ -22,5 +23,6 @@ pub use mount::{
 pub use notify::Watch;
 pub use process::{
     ChildExit, FilterInsn, apply_seccomp_filter, die_by_seccomp, fork_process, pidfd_open,
-    pidfd_pid, pidfd_send_signal, reap_namespace, set_no_new_privs, wait_child, wait_pidfd,
+    pidfd_pid, pidfd_send_signal, reap_namespace, reboot_restart, set_no_new_privs, wait_child,
+    wait_pidfd,
 };

@@ -1,0 +1,43 @@
+name: MicroVM (nested KVM)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  pull_request:
+    types: [labeled, synchronize, opened, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  microvm:
+    # The microVM check needs three levels of virtualisation (runner -> NixOS
+    # test VM -> Firecracker), which GitHub-hosted runners do not guarantee.
+    # It runs only on the self-hosted `nested-kvm` runner, and never for a fork:
+    # a self-hosted runner must not execute code from a repository it does not
+    # own. Fork PRs never reach this job.
+    if: >-
+      github.event_name != 'pull_request'
+      || (contains(github.event.pull_request.labels.*.name, 'run-microvm')
+          && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, linux, x64, nested-kvm]
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+      - name: Run the microVM NixOS test (design tests 13-37)
+        run: nix build .#checks.x86_64-linux.microvm --no-link
+      - name: Upload the NixOS test log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: microvm-test-log
+          path: result/log.html

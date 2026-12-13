@@ -24,6 +24,7 @@ use crate::spawn::{self, Sandbox};
 
 const INITIAL_WINDOW: u64 = 16 * 1024;
 
+#[derive(Debug)]
 struct Config {
     socket: Option<PathBuf>,
     policy: Option<PathBuf>,
@@ -34,6 +35,9 @@ struct Config {
     runtimes: BTreeMap<String, String>,
     check: bool,
     strict: bool,
+    microvm: bool,
+    vm_dir: Option<PathBuf>,
+    vcpus_max: Option<u32>,
 }
 
 pub fn run() -> Result<(), String> {
@@ -65,6 +69,55 @@ pub fn run() -> Result<(), String> {
     }
     let layout = nsbx_cgroup::Layout::establish().map_err(|e| e.to_string())?;
     layout.reap_abandoned().map_err(|e| e.to_string())?;
+    // With `--microvm`, every prerequisite must be present before the socket
+    // opens (V6, design §3.2). A failed check refuses the whole start.
+    let vm_host = if cfg.microvm {
+        let vm_dir = cfg.vm_dir.clone().ok_or("--microvm needs --vm-dir")?;
+        let vcpus_max = cfg.vcpus_max.ok_or("--microvm needs --vcpus-max")?;
+        let vmm_seccomp = nsbx_policy::bpf::compile_vmm(&seccomp).map_err(|e| e.to_string())?;
+        let vmm_sha = nsbx_policy::bpf::vmm_sha256(&vmm_seccomp);
+        let host = crate::vm::Host {
+            vm_dir,
+            vcpus_max,
+            vmm_seccomp,
+        };
+        crate::vm::check_host(&host)?;
+        // Each microVM profile's co-built `policy.json.vm` must tie, and its
+        // vcpus must fit within --vcpus-max (design §3.2 steps 4 and 5).
+        for (name, path) in &cfg.runtimes {
+            let Some(profile) = policy.get(name) else {
+                continue;
+            };
+            if profile.backend != Backend::Microvm {
+                continue;
+            }
+            let tied = tie_runtime(path, name, profile, &seccomp, &etc)?;
+            let Some(vm) = tied.vm.as_ref() else {
+                return Err(format!(
+                    "microvm profile {name} has no policy.json vm object"
+                ));
+            };
+            if vm.vmm_seccomp_sha256 != vmm_sha {
+                return Err(format!(
+                    "microvm profile {name}: vmm seccomp hash {} does not match compiled {vmm_sha}",
+                    vm.vmm_seccomp_sha256
+                ));
+            }
+            let vcpus = profile
+                .vm
+                .ok_or_else(|| format!("microvm profile {name} has no [vm] table"))?
+                .vcpus;
+            if vcpus > host.vcpus_max {
+                return Err(format!(
+                    "microvm profile {name} asks for {vcpus} vcpus, above --vcpus-max {}",
+                    host.vcpus_max
+                ));
+            }
+        }
+        Some(host)
+    } else {
+        None
+    };
     if socket.exists() {
         std::fs::remove_file(&socket).map_err(|e| e.to_string())?;
     }
@@ -97,6 +150,7 @@ pub fn run() -> Result<(), String> {
             runtimes: &cfg.runtimes,
             idmap: cfg.idmap.as_deref(),
             layout: &layout,
+            vm: vm_host.clone(),
         };
         if let Err(err) = serve(&stream, &host) {
             eprintln!("connection: {err}");
@@ -154,13 +208,12 @@ fn release(job: Live) {
     let _ = job.box_.job.kill();
     let _ = job.box_.job.wait_empty(Duration::from_secs(2));
     let _ = job.box_.job.remove();
+    if let Some((dir, id)) = &job.vm_cleanup {
+        crate::vm::remove_job_dir(dir, id);
+    }
 }
 
-fn serve_loop(
-    stream: &UnixStream,
-    host: &Host<'_>,
-    live: &mut Option<Live>,
-) -> Result<(), String> {
+fn serve_loop(stream: &UnixStream, host: &Host<'_>, live: &mut Option<Live>) -> Result<(), String> {
     let fd = stream.as_raw_fd();
     let mut buf = Vec::new();
     let mut hello = false;
@@ -246,7 +299,11 @@ fn serve_loop(
                     let ack = HelloAck {
                         proto: msg::PROTOCOL_VERSION,
                         supervisor: "nsbx-supervisor/0.1".into(),
-                        features: serde_json::Map::new(),
+                        features: serde_json::Map::from_iter([
+                            ("namespace".into(), serde_json::Value::Bool(true)),
+                            ("microvm".into(), serde_json::Value::Bool(host.vm.is_some())),
+                            ("egress_proxy".into(), serde_json::Value::Bool(false)),
+                        ]),
                         profiles: host.policy.names().map(str::to_string).collect(),
                     };
                     send_json(fd, FrameType::HelloAck, &ack)?;
@@ -325,6 +382,13 @@ struct Live {
     runtime: String,
     truncated: bool,
     warden: std::os::fd::OwnedFd,
+    backend: msg::Backend,
+    vm: bool,
+    started_sent: bool,
+    status_buf: Vec<u8>,
+    vm_setup_failed: Option<String>,
+    vm_exit: Option<String>,
+    vm_cleanup: Option<(PathBuf, String)>,
 }
 
 struct Host<'a> {
@@ -335,6 +399,7 @@ struct Host<'a> {
     runtimes: &'a BTreeMap<String, String>,
     idmap: Option<&'a Path>,
     layout: &'a nsbx_cgroup::Layout,
+    vm: Option<crate::vm::Host>,
 }
 
 fn start_job(fd: i32, submit: &Submit, host: &Host<'_>) -> Result<Live, String> {
@@ -346,6 +411,7 @@ fn start_job(fd: i32, submit: &Submit, host: &Host<'_>) -> Result<Live, String> 
         runtimes,
         idmap: idmap_sock,
         layout,
+        vm,
     } = host;
     let Some(principal) = principals.get(&submit.principal) else {
         reject(
@@ -391,10 +457,6 @@ fn start_job(fd: i32, submit: &Submit, host: &Host<'_>) -> Result<Live, String> 
     let profile = policy
         .get(profile_name)
         .ok_or_else(|| format!("unknown profile {profile_name}"))?;
-    if profile.backend != Backend::Namespace {
-        reject(fd, submit, "unsupported_feature", "backend", "microvm")?;
-        return Err("microvm backend is not implemented".into());
-    }
     if effective["network"].as_str() == Some("egress-proxy") {
         reject(fd, submit, "unsupported_feature", "network", "egress-proxy")?;
         return Err("egress proxy is not implemented".into());
@@ -403,6 +465,22 @@ fn start_job(fd: i32, submit: &Submit, host: &Host<'_>) -> Result<Live, String> 
         .get(profile_name)
         .ok_or_else(|| format!("no --runtime for {profile_name}"))?;
     let tied = tie_runtime(given, profile_name, profile, seccomp, etc)?;
+    if profile.backend == Backend::Microvm {
+        let Some(vm_host) = vm else {
+            reject(fd, submit, "unsupported_feature", "backend", "microvm")?;
+            return Err("microvm backend is not enabled".into());
+        };
+        return start_microvm_job(
+            fd,
+            submit,
+            vm_host,
+            layout,
+            *idmap_sock,
+            profile,
+            &effective,
+            &tied,
+        );
+    }
     let runtime = tied.env.to_str().ok_or("runtime path is not utf-8")?;
     let argv0 = effective["argv"]
         .as_array()
@@ -491,6 +569,7 @@ fn start_job(fd: i32, submit: &Submit, host: &Host<'_>) -> Result<Live, String> 
         started_box.stderr,
         started_box.status,
         output_cap,
+        false,
     ) {
         Ok(warden) => warden,
         Err(err) => {
@@ -523,7 +602,7 @@ fn start_job(fd: i32, submit: &Submit, host: &Host<'_>) -> Result<Live, String> 
         id: submit.job_id.to_string(),
         hash: submit.request_hash.clone(),
         policy_hash: tied.policy_hash,
-        output_cap: output_cap,
+        output_cap,
         box_: sandbox,
         credit: INITIAL_WINDOW,
         seq: 0,
@@ -544,6 +623,169 @@ fn start_job(fd: i32, submit: &Submit, host: &Host<'_>) -> Result<Live, String> 
         runtime: root,
         truncated: false,
         warden: warden.pidfd,
+        backend: msg::Backend::Namespace,
+        vm: false,
+        started_sent: true,
+        status_buf: Vec::new(),
+        vm_setup_failed: None,
+        vm_exit: None,
+        vm_cleanup: None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_microvm_job(
+    fd: i32,
+    submit: &Submit,
+    vm_host: &crate::vm::Host,
+    layout: &nsbx_cgroup::Layout,
+    idmap_sock: Option<&Path>,
+    profile: &nsbx_policy::Profile,
+    effective: &serde_json::Value,
+    tied: &TiedRuntime,
+) -> Result<Live, String> {
+    let vm_policy = tied
+        .vm
+        .as_ref()
+        .ok_or_else(|| "microvm profile has no policy.json vm object".to_string())?;
+    let vm_cfg = profile
+        .vm
+        .ok_or_else(|| "microvm profile has no [vm] table".to_string())?;
+    // The guest root already contains the closure, so argv0 stays the bare
+    // executable name; the guest resolves it under its own /bin.
+    let Some(items) = effective["argv"].as_array() else {
+        return Err("effective argv is not a list".into());
+    };
+    let mut argv = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let text = item
+            .as_str()
+            .ok_or_else(|| format!("argv[{i}] is not a string"))?;
+        if text.contains('\n') {
+            return Err("argv contains a newline".into());
+        }
+        argv.push(text.to_string());
+    }
+    let memory = effective["limits"]["memory_bytes"]
+        .as_u64()
+        .unwrap_or(512 * 1024 * 1024);
+    let wall_ms = effective["limits"]["wall_ms"].as_u64().unwrap_or(60_000);
+    let output_cap = effective["limits"]["output_bytes"]
+        .as_u64()
+        .unwrap_or(1024 * 1024);
+    let pids = effective["limits"]["pids"].as_u64().unwrap_or(64);
+    let pids = u32::try_from(pids).unwrap_or(64);
+    // The guest image holds the same closure at the same store paths; Landlock
+    // rules in the guest are computed from this list.
+    let closure = spawn::closure_of(&tied.env).map_err(|e| e.to_string())?;
+    let runtime = tied.env.to_str().ok_or("runtime path is not utf-8")?;
+    let mut spec = render_spec(
+        runtime,
+        "/etc",
+        &argv,
+        &closure,
+        &profile.seccomp,
+        Path::new("/etc/nsbx/seccomp"),
+        profile.workspace_exec,
+    );
+    append_identity(&mut spec, &profile.collect_prefixes)?;
+    if profile.proc == ProcMode::Full {
+        spec.push_str("proc\nfull\nmemory_bytes\n");
+        spec.push_str(&memory.to_string());
+        spec.push('\n');
+    }
+    send_json(
+        fd,
+        FrameType::Accepted,
+        &Accepted {
+            job_id: submit.job_id,
+            slot: 0,
+        },
+    )?;
+    let started = Instant::now();
+    let map = if dev_mode() {
+        spawn::IdMap::Caller
+    } else {
+        spawn::IdMap::Slot { base: 2_000_000 }
+    };
+    let cpu = if layout.controllers().contains("cpu") {
+        Some((profile.cpu.quota_us, profile.cpu.period_us))
+    } else {
+        None
+    };
+    let id = submit.job_id.simple().to_string();
+    // crate::vm::spawn names the cgroup `jobs/<id>` and the directory `vm-dir/vm-<id>`
+    // from the same id.
+    let (running, vsock) = crate::vm::spawn(
+        vm_host,
+        layout,
+        &id,
+        &spec,
+        vm_policy,
+        vm_cfg.vcpus,
+        memory,
+        vm_cfg.vmm_overhead_bytes,
+        pids.max(1),
+        cpu,
+        map,
+        idmap_sock,
+        &vm_host.vmm_seccomp,
+        !dev_mode(),
+    )?;
+    let (status, stdout, stderr) =
+        crate::vm::accept_vsock(vsock, Duration::from_millis(vm_cfg.boot_timeout_ms))?;
+    let warden = match crate::warden::spawn(stdout, stderr, status, output_cap, true) {
+        Ok(warden) => warden,
+        Err(err) => {
+            let _ = running.job.kill();
+            let _ = running.job.wait_empty(Duration::from_secs(2));
+            let _ = running.job.remove();
+            crate::vm::remove_job_dir(&vm_host.vm_dir, &id);
+            return Err(err);
+        }
+    };
+    let sandbox = Sandbox {
+        stdout: warden.stdout,
+        stderr: warden.stderr,
+        report: running.report,
+        status: warden.status,
+        pidfd: running.pidfd,
+        job: running.job,
+    };
+    let epoch = Epoch::new();
+    let ticket = epoch.ticket();
+    Ok(Live {
+        id: submit.job_id.to_string(),
+        hash: submit.request_hash.clone(),
+        policy_hash: tied.policy_hash.clone(),
+        output_cap,
+        box_: sandbox,
+        credit: INITIAL_WINDOW,
+        seq: 0,
+        stdout_bytes: 0,
+        stderr_bytes: 0,
+        started,
+        wall_at: started + Duration::from_millis(wall_ms),
+        wall_hit: false,
+        epoch,
+        ticket,
+        cancel: None,
+        sandbox_done: false,
+        out_open: true,
+        err_open: true,
+        report: Vec::new(),
+        finished: false,
+        result: Vec::new(),
+        runtime: runtime.to_string(),
+        truncated: false,
+        warden: warden.pidfd,
+        backend: msg::Backend::Microvm,
+        vm: true,
+        started_sent: false,
+        status_buf: Vec::new(),
+        vm_setup_failed: None,
+        vm_exit: None,
+        vm_cleanup: Some((vm_host.vm_dir.clone(), id)),
     })
 }
 
@@ -603,8 +845,69 @@ fn pump(sock: i32, job: &mut Live) -> Result<(), String> {
         job.truncated = true;
         let _ = job.box_.job.kill();
     }
+    if job.vm {
+        process_vm_status(sock, job)?;
+    }
     if job.sandbox_done && !job.out_open && !job.err_open && !job.finished {
         finish(sock, job)?;
+    }
+    Ok(())
+}
+
+/// Read and process the guest's status records (setup first, then exit) from
+/// the warden's status pipe. This is the moment the host emits `Started`
+/// (design §3.3 step 8).
+fn process_vm_status(sock: i32, job: &mut Live) -> Result<(), String> {
+    loop {
+        let mut tmp = [0u8; 4096];
+        match nsbx_sys::read_fd(job.box_.status.as_raw_fd(), &mut tmp) {
+            Ok(0) => return Ok(()),
+            Ok(n) => {
+                job.status_buf.extend_from_slice(&tmp[..n]);
+                if job.status_buf.len() > 1_048_576 {
+                    return Err("status record is too large".into());
+                }
+            }
+            Err(err) if would_block(&err) => break,
+            Err(_) => break,
+        }
+    }
+    // Drain whole lines. `job.status_buf` holds only unprocessed bytes after
+    // each record is removed below, so `take_until_newline` is cheap.
+    while let Some(pos) = job.status_buf.iter().position(|&b| b == b'\n') {
+        let line: Vec<u8> = job.status_buf.drain(..=pos).collect();
+        let line = String::from_utf8_lossy(&line);
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let value: serde_json::Value =
+            serde_json::from_str(line).unwrap_or(serde_json::Value::Null);
+        if let Some(setup) = value.get("setup") {
+            if !job.started_sent {
+                if setup == &serde_json::Value::Bool(true) {
+                    let setup_us =
+                        u64::try_from(job.started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    send_json(
+                        sock,
+                        FrameType::Started,
+                        &Started {
+                            job_id: job.id.parse().map_err(|_| "job id".to_string())?,
+                            setup_us,
+                        },
+                    )?;
+                    job.started_sent = true;
+                } else if let Some(stage) = setup.as_str() {
+                    job.vm_setup_failed = Some(format!("guest:{stage}"));
+                    job.started_sent = true;
+                    let _ = job.box_.job.kill();
+                }
+            }
+            continue;
+        }
+        if value.get("exit").is_some() {
+            job.vm_exit = Some(line.to_string());
+        }
     }
     Ok(())
 }
@@ -658,6 +961,9 @@ fn drain(sock: i32, job: &mut Live, stdout: bool) -> Result<bool, String> {
 fn finish(sock: i32, job: &mut Live) -> Result<(), String> {
     let waited = nsbx_sys::wait_pidfd(job.box_.pidfd.as_raw_fd()).map_err(|e| e.to_string())?;
     let _ = nsbx_sys::wait_pidfd(job.warden.as_raw_fd());
+    if job.vm {
+        return finish_vm(sock, job, waited.exit_code());
+    }
     let mut status_buf = Vec::new();
     loop {
         let mut tmp = [0u8; 4096];
@@ -706,8 +1012,101 @@ fn finish(sock: i32, job: &mut Live) -> Result<(), String> {
         runtime: job.runtime.clone(),
         policy_hash: job.policy_hash.clone(),
         insecure_dev_mode: dev_mode(),
+        backend: job.backend,
+        memory_peak_source: msg::PeakSource::Host,
     };
     let _ = sock;
+    job.result = encode(
+        FrameType::Exited,
+        &serde_json::to_vec(&result).map_err(|e| e.to_string())?,
+    )?;
+    job.finished = true;
+    let _ = job.box_.job.kill();
+    Ok(())
+}
+
+fn finish_vm(sock: i32, job: &mut Live, _vmm_exit: Option<i32>) -> Result<(), String> {
+    // Drain any status record that raced the VMM exit.
+    let _ = process_vm_status(sock, job);
+    let mut exit_code = None;
+    let mut signal = None;
+    let mut guest_oom = false;
+    let mut guest_peak = 0u64;
+    let mut artifacts = Vec::new();
+    if let Some(line) = &job.vm_exit
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(line)
+    {
+        exit_code = value.get("exit").and_then(|v| v.as_i64()).map(|v| v as i32);
+        signal = value
+            .get("signal")
+            .and_then(|v| v.as_i64())
+            .map(|v| v as i32);
+        guest_oom = value.get("oom").and_then(|v| v.as_bool()).unwrap_or(false);
+        guest_peak = value
+            .get("memory_peak_bytes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        artifacts = parse_artifacts(line.as_bytes());
+    }
+    let failure = job.vm_setup_failed.clone();
+    let oom_kills = job.box_.job.oom_kills().unwrap_or(0);
+    let host_oom = oom_kills > 0;
+    let host_peak = job.box_.job.memory_peak().unwrap_or(0);
+    let produced = job.stdout_bytes.saturating_add(job.stderr_bytes);
+    let capped = job.output_cap > 0 && produced >= job.output_cap;
+    const SIGSYS: i32 = 31;
+    let (reason, stage, code) = if failure.is_some() {
+        (TerminationReason::SetupFailed, failure, exit_code)
+    } else if job.wall_hit {
+        (TerminationReason::WallTimeout, None, None)
+    } else if job.cancel.is_some() {
+        (TerminationReason::Cancelled, None, None)
+    } else if host_oom {
+        (TerminationReason::SandboxDied, Some("vmm_oom".into()), None)
+    } else if guest_oom {
+        (TerminationReason::Oom, None, None)
+    } else if capped {
+        (TerminationReason::OutputLimit, None, None)
+    } else if signal == Some(SIGSYS) {
+        (TerminationReason::SeccompKill, None, None)
+    } else if let Some(code) = exit_code {
+        (TerminationReason::Exited, None, Some(code))
+    } else {
+        (TerminationReason::SandboxDied, None, None)
+    };
+    // Guest peak wins when the guest reported one; host cgroup peak otherwise.
+    let memory_peak = if guest_peak > 0 {
+        guest_peak
+    } else {
+        host_peak
+    };
+    let result = ResultV1 {
+        job_id: job.id.parse().map_err(|_| "job id".to_string())?,
+        reason,
+        stage,
+        exit_code: code,
+        signal,
+        wall_ms: u64::try_from(job.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        cpu_user_us: 0,
+        cpu_sys_us: 0,
+        memory_peak_bytes: memory_peak,
+        oom_kills,
+        pids_limit_hits: 0,
+        stdout_bytes: job.stdout_bytes,
+        stderr_bytes: job.stderr_bytes,
+        output_truncated: job.truncated,
+        artifacts,
+        cleanup: Cleanup::Ok,
+        runtime: job.runtime.clone(),
+        policy_hash: job.policy_hash.clone(),
+        insecure_dev_mode: dev_mode(),
+        backend: job.backend,
+        memory_peak_source: if guest_peak > 0 {
+            msg::PeakSource::Guest
+        } else {
+            msg::PeakSource::Host
+        },
+    };
     job.result = encode(
         FrameType::Exited,
         &serde_json::to_vec(&result).map_err(|e| e.to_string())?,
@@ -755,6 +1154,7 @@ fn termination(
 struct TiedRuntime {
     env: PathBuf,
     policy_hash: String,
+    vm: Option<nsbx_policy::document::VmPolicy>,
 }
 
 /// Production runtimes are the `mkRuntime` output: `policy.json` names that
@@ -776,6 +1176,7 @@ fn tie_runtime(
         return Ok(TiedRuntime {
             env: root.to_path_buf(),
             policy_hash: "insecure-dev".into(),
+            vm: None,
         });
     }
     let text = std::fs::read_to_string(&policy_path).map_err(|e| e.to_string())?;
@@ -799,6 +1200,25 @@ fn tie_runtime(
             doc.profile_version, profile.version
         ));
     }
+    // A microVM profile's policy.json must carry the co-built `vm` object, and
+    // a namespace profile's must not (design §2.3).
+    let vm = match (profile.backend, doc.vm.as_ref()) {
+        (nsbx_policy::profile::Backend::Microvm, Some(vm)) => {
+            nsbx_policy::document::check_vm(vm)?;
+            Some(vm.clone())
+        }
+        (nsbx_policy::profile::Backend::Microvm, None) => {
+            return Err(format!(
+                "microvm profile {profile_name} has no policy.json vm object"
+            ));
+        }
+        (nsbx_policy::profile::Backend::Namespace, Some(_)) => {
+            return Err(format!(
+                "namespace profile {profile_name} must not carry a vm object"
+            ));
+        }
+        (nsbx_policy::profile::Backend::Namespace, None) => None,
+    };
     let env = std::fs::canonicalize(root.join("env")).map_err(|e| format!("runtime env: {e}"))?;
     let etc_tied =
         std::fs::canonicalize(root.join("etc")).map_err(|e| format!("runtime etc: {e}"))?;
@@ -820,10 +1240,7 @@ fn tie_runtime(
     if !paths.iter().any(|path| path == env_s) {
         return Err("runtime env is not in the co-built closure".into());
     }
-    let digest = format!(
-        "{:016x}",
-        nsbx_policy::document::landlock_digest(&paths)
-    );
+    let digest = format!("{:016x}", nsbx_policy::document::landlock_digest(&paths));
     if digest != doc.landlock_digest {
         return Err("landlock digest does not match store-paths".into());
     }
@@ -841,6 +1258,7 @@ fn tie_runtime(
     Ok(TiedRuntime {
         env,
         policy_hash: doc.bpf_hash,
+        vm,
     })
 }
 
@@ -1056,6 +1474,9 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Config, String> {
         runtimes: BTreeMap::new(),
         check: false,
         strict: false,
+        microvm: false,
+        vm_dir: None,
+        vcpus_max: None,
     };
     let mut i = 0;
     while i < args.len() {
@@ -1069,6 +1490,18 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Config, String> {
         match arg {
             "--check" => cfg.check = true,
             "--strict" => cfg.strict = true,
+            "--microvm" => cfg.microvm = true,
+            "--vm-dir" => cfg.vm_dir = Some(PathBuf::from(next(&mut i)?)),
+            "--vcpus-max" => {
+                let value = next(&mut i)?;
+                let n: u32 = value
+                    .parse()
+                    .map_err(|_| format!("--vcpus-max needs an integer, got {value}"))?;
+                if n == 0 {
+                    return Err("--vcpus-max must be at least 1".into());
+                }
+                cfg.vcpus_max = Some(n);
+            }
             "--socket" => cfg.socket = Some(PathBuf::from(next(&mut i)?)),
             "--policy" => cfg.policy = Some(PathBuf::from(next(&mut i)?)),
             "--seccomp" => cfg.seccomp = Some(PathBuf::from(next(&mut i)?)),
@@ -1084,13 +1517,16 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Config, String> {
             }
             "--help" => {
                 println!(
-                    "nsbx-supervisor --socket PATH --policy DIR --seccomp DIR --principals FILE --etc DIR --runtime NAME=STORE [--idmap SOCK] [--check] [--strict]"
+                    "nsbx-supervisor --socket PATH --policy DIR --seccomp DIR --principals FILE --etc DIR --runtime NAME=STORE [--idmap SOCK] [--microvm --vm-dir DIR --vcpus-max N] [--check] [--strict]"
                 );
                 std::process::exit(0);
             }
             other => return Err(format!("unknown argument {other}")),
         }
         i += 1;
+    }
+    if !cfg.microvm && (cfg.vm_dir.is_some() || cfg.vcpus_max.is_some()) {
+        return Err("--vm-dir and --vcpus-max require --microvm".into());
     }
     Ok(cfg)
 }
@@ -1165,6 +1601,41 @@ mod tests {
             cfg.idmap.as_deref().and_then(|p| p.to_str()),
             Some("/run/nsbx-idmap.sock")
         );
+    }
+
+    #[test]
+    fn microvm_flags_require_microvm() {
+        // --vm-dir or --vcpus-max without --microvm is an error (design §2.5).
+        let err = parse(["--vm-dir".into(), "/run/nsbx/vm".into()].into_iter()).unwrap_err();
+        assert!(err.contains("--microvm"), "{err}");
+        let err = parse(["--vcpus-max".into(), "2".into()].into_iter()).unwrap_err();
+        assert!(err.contains("--microvm"), "{err}");
+        // With --microvm both are accepted, and vcpus-max must be positive.
+        let cfg = parse(
+            [
+                "--microvm".into(),
+                "--vm-dir".into(),
+                "/run/nsbx/vm".into(),
+                "--vcpus-max".into(),
+                "2".into(),
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+        assert!(cfg.microvm);
+        assert_eq!(cfg.vcpus_max, Some(2));
+        let err = parse(
+            [
+                "--microvm".into(),
+                "--vm-dir".into(),
+                "/run/nsbx/vm".into(),
+                "--vcpus-max".into(),
+                "0".into(),
+            ]
+            .into_iter(),
+        )
+        .unwrap_err();
+        assert!(err.contains("vcpus-max"), "{err}");
     }
 
     #[test]

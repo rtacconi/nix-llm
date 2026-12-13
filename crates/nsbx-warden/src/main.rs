@@ -30,13 +30,32 @@ mod linux {
     const STATUS_OUT: i32 = 9;
 
     pub fn run() -> Result<(), String> {
-        let cap: u64 = std::env::args()
-            .nth(1)
-            .ok_or_else(|| "usage: nsbx-warden CAP".to_string())?
-            .parse()
-            .map_err(|_| "cap is not a number".to_string())?;
+        let mut cap = None;
+        let mut vm = false;
+        for arg in std::env::args().skip(1) {
+            match arg.as_str() {
+                "--vm" => vm = true,
+                value => {
+                    cap = Some(
+                        value
+                            .parse()
+                            .map_err(|_| format!("cap is not a number: {value}"))?,
+                    );
+                }
+            }
+        }
+        let cap = cap.ok_or_else(|| "usage: nsbx-warden CAP [--vm]".to_string())?;
         confine()?;
-        let mut left = cap;
+        if vm {
+            forward_vm(cap)
+        } else {
+            forward_pipes(cap)
+        }
+    }
+
+    /// Namespace mode: forward stdout/stderr until EOF, then decode the single
+    /// status record written at the end.
+    fn forward_pipes(mut left: u64) -> Result<(), String> {
         let mut out_open = true;
         let mut err_open = true;
         while out_open || err_open {
@@ -48,6 +67,62 @@ mod linux {
             }
         }
         take_status()
+    }
+
+    /// MicroVM mode: forward stdout/stderr and, interleaved with them, every
+    /// complete newline-delimited status record as it arrives (the guest's
+    /// setup record first, the exit record last).
+    fn forward_vm(mut left: u64) -> Result<(), String> {
+        let mut out_open = true;
+        let mut err_open = true;
+        let mut status_open = true;
+        let mut buf: Vec<u8> = Vec::new();
+        while out_open || err_open || status_open {
+            if out_open && nsbx_sys::poll_in(STDOUT_IN, 0).map_err(|e| e.to_string())? {
+                out_open = copy(STDOUT_IN, STDOUT_OUT, &mut left)?;
+            }
+            if err_open && nsbx_sys::poll_in(STDERR_IN, 0).map_err(|e| e.to_string())? {
+                err_open = copy(STDERR_IN, STDERR_OUT, &mut left)?;
+            }
+            if status_open && nsbx_sys::poll_in(STATUS_IN, 0).map_err(|e| e.to_string())? {
+                status_open = forward_lines(STATUS_IN, STATUS_OUT, &mut buf)?;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
+    fn forward_lines(from: i32, to: i32, buf: &mut Vec<u8>) -> Result<bool, String> {
+        let mut chunk = [0u8; 4096];
+        match nsbx_sys::read_fd(from, &mut chunk) {
+            Ok(0) => {
+                // EOF: flush any trailing bytes as a final line.
+                if !buf.is_empty() {
+                    write_all(to, buf)?;
+                    write_all(to, b"\n")?;
+                    buf.clear();
+                }
+                return Ok(false);
+            }
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() > 1_048_576 {
+                    return Err("status record is too large".into());
+                }
+            }
+            Err(err)
+                if err.raw_os_error() == Some(libc::EAGAIN)
+                    || err.raw_os_error() == Some(libc::EWOULDBLOCK) =>
+            {
+                return Ok(true);
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+        while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = buf.drain(..=pos).collect();
+            write_all(to, &line)?;
+        }
+        Ok(true)
     }
 
     fn take_status() -> Result<(), String> {
