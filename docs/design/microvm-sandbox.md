@@ -1,6 +1,6 @@
 # MicroVM sandbox backend (optional, default off)
 
-**Status:** design. Nothing here is implemented yet.
+**Status:** design accepted (2026-12-13). Nothing here is implemented yet.
 **Scope:** milestone M10 in [design.md §18](../design.md#18-roadmap-experiments-and-open-decisions),
 minus forensic replay. This document supersedes the "Interface" section of
 [microvm.md](../microvm.md) once it is accepted.
@@ -616,6 +616,12 @@ It does not skip. Each probe has its positive control and benign twin, as
 | Q2 | `/dev/kvm` stays at the systemd default (0666, group `kvm`). The module asserts it. idmap's contract is not widened. |
 | Q3 | CI lives in the repository as GitHub Actions. Hosted runners run check, build and the existing kernel VM test. A self-hosted `nested-kvm` runner runs the microVM check, and never for fork PRs. See "CI in the repository" below. |
 | Q7 | A failed microVM startup check refuses the whole supervisor start. Losing KVM at runtime degrades only microVM (§3.8). |
+| Q4 | Hand-written Nix derivations, not `microvm.nix`. Revisit only if the guest needs more than stage 2. |
+| Q5 | x86_64 only for now. Flake outputs are guarded by system. |
+| Q6 | `linuxPackages_6_12` (LTS), bumped with `nixpkgs`. The nightly workflow does the first half of the pin bump watcher. Advisory alerting is a follow-up task. |
+| Q8 | `memory_peak_bytes` is the guest peak when there is an exit record and the host cgroup peak otherwise, with a flag saying which one it is. |
+| Q9 | No entropy device. Test 17 checks that `os.urandom(16)` does not block, and the device is added only if it does. |
+| Q10 | Run experiment E14 before writing any jail code. The `vmm.toml` seccomp source comes from its conformance trace. If E14 fails, §3.3 is revised before implementation continues. |
 
 #### CI in the repository: GitHub Actions (part of the implementation)
 
@@ -685,13 +691,4 @@ step asserts that `/dev/kvm` exists in the node. A builder without
 `nested-kvm` cannot schedule the check, so it fails instead of passing
 silently.
 
-### Still open
-
-| # | Question | Default taken in this design |
-|---|----------|------------------------------|
-| Q4 | **microvm.nix.** Should the guest be built with the `microvm.nix` flake instead of hand-written derivations? | No. It targets full NixOS guests with systemd, while this guest's init is stage 2. It would also add a flake input. Revisit if the guest needs more than stage 2. |
-| Q5 | **aarch64.** Firecracker on aarch64 needs a PE `Image` kernel and has different device details. | x86_64 only. The flake outputs are guarded by system. |
-| Q6 | **Guest kernel line and bump policy.** Which kernel series? How are the advisory watcher and the pin-bump automation (R30, §15.5 nightly) wired? | `linuxPackages_6_12` (LTS), bumped with nixpkgs. The watcher is a follow-up task, tracked in the PR. |
-| Q8 | **Which memory peak is reported.** Guest peak, host peak, or both? | Guest peak when there is an exit record, otherwise host peak, plus a flag. Adding a second field would be a larger schema change. |
-| Q9 | **Entropy in the guest.** With no virtio-rng, the guest depends on RDRAND and jitter entropy for `getrandom`. Is that acceptable for Python workloads at early boot? | Accept, and check in test 17 that `python3 -c 'import os; os.urandom(16)'` does not block. Add Firecracker's entropy device only if it does. |
-| Q10 | **Experiment E14** (new): can Firecracker run with the slot UID map, the Landlock rules and the `vmm` seccomp filter from §3.3, and what is the conformance trace for the outer filter? | Run it before writing the jail code. The `vmm.toml` seccomp source comes from its trace. |
+All open questions are resolved (2026-12-13).
