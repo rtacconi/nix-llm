@@ -509,6 +509,135 @@ class SupervisorMicrovmTests(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_microvm_boot_timeout_emits_setup_failed_boot(self) -> None:
+        """Design §3.3 step 7, §3.8 & Test 35: when a microVM hangs during boot and
+        exceeds boot_timeout_ms, the supervisor must tear down cleanly and emit
+        Exited{reason='setup_failed', stage='boot'} instead of dropping the connection."""
+        # Build a valid /nix/store microVM runtime whose erofs /init sleeps forever
+        # without connecting vsock, with matching image_sha256 in policy.json.
+        expr = f"""
+        let
+          flake = builtins.getFlake "{REPO_ROOT}";
+          pkgs = flake.inputs.nixpkgs.legacyPackages.x86_64-linux;
+          realRt = flake.packages.x86_64-linux.python-compute-vm;
+          hangInit = pkgs.runCommand "hang-init" {{ nativeBuildInputs = [ pkgs.stdenv.cc ]; }} ''
+            cat > init.c <<'EOF'
+            void _start(void) {{
+              for (;;) {{
+                __asm__ volatile("syscall" :: "a"(34) : "rcx", "r11", "memory");
+              }}
+            }}
+            EOF
+            cc -O2 -nostdlib -static init.c -o $out
+          '';
+          hangImg = pkgs.runCommand "hang-guest.erofs" {{ nativeBuildInputs = [ pkgs.erofs-utils ]; }} ''
+            root=$TMPDIR/root
+            mkdir -p "$root/dev" "$root/proc" "$root/sys"
+            cp ${{hangInit}} "$root/init"
+            chmod 0755 "$root/init"
+            mkfs.erofs -T 0 -U 00000000-0000-0000-0000-000000000000 --quiet "$out" "$root"
+          '';
+        in pkgs.runCommand "hang-vm-runtime" {{ nativeBuildInputs = [ pkgs.jq ]; }} ''
+          mkdir -p $out
+          ln -s $(readlink -f ${{realRt}}/env) $out/env
+          ln -s $(readlink -f ${{realRt}}/etc) $out/etc
+          cp ${{realRt}}/store-paths $out/store-paths
+          cp ${{realRt}}/profile.toml $out/profile.toml
+          img_sha=$(sha256sum ${{hangImg}} | cut -d' ' -f1)
+          jq --arg rt "$out" --arg img "${{hangImg}}" --arg sha "$img_sha" \
+            '.runtime = $rt | .vm.image = $img | .vm.image_sha256 = $sha' \
+            ${{realRt}}/policy.json > $out/policy.json
+        ''
+        """
+        build = subprocess.run(
+            ["nix", "build", "--impure", "--no-link", "--print-out-paths", "--expr", expr],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(build.returncode, 0, f"failed to build hang-boot fixture: {build.stderr}")
+        hang_rt = Path(build.stdout.strip().splitlines()[-1])
+
+        tmp = Path(tempfile.mkdtemp(prefix="nsbx-adv-boottimeout-", dir="/tmp"))
+        try:
+            profiles_dir = tmp / "profiles"
+            profiles_dir.mkdir()
+            profile_text = (REPO_ROOT / "policy" / "profiles" / "python-compute-vm.toml").read_text()
+            profile_text = profile_text.replace("boot_timeout_ms = 10_000", "boot_timeout_ms = 800")
+            (profiles_dir / "python-compute-vm.toml").write_text(profile_text)
+
+            vm_dir = tmp / "vm"
+            vm_dir.mkdir(mode=0o700)
+            os.chmod(vm_dir, 0o700)
+            principals = tmp / "principals.json"
+            principals.write_text(json.dumps([{"id": "agent-a", "profiles": ["python-compute-vm"]}]))
+            sock_path = tmp / "s.sock"
+            log_path = tmp / "sup.log"
+            etc_path = (hang_rt / "etc").resolve()
+
+            proc = start_supervisor(
+                self.bin_dir,
+                [
+                    "--policy",
+                    str(profiles_dir),
+                    "--seccomp",
+                    str(REPO_ROOT / "policy" / "seccomp"),
+                    "--principals",
+                    str(principals),
+                    "--etc",
+                    str(etc_path),
+                    "--runtime",
+                    f"python-compute-vm={hang_rt}",
+                    "--microvm",
+                    "--vm-dir",
+                    str(vm_dir),
+                    "--vcpus-max",
+                    "2",
+                ],
+                sock_path,
+                log_path,
+                wait_timeout=20.0,
+            )
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.connect(str(sock_path))
+                    s.sendall(encode_json_frame(FT_HELLO, {"proto": [1], "client": "adv"}))
+                    ftype, _ = recv_frame(s)
+                    self.assertEqual(ftype, FT_HELLO_ACK)
+
+                    req = {"profile": "python-compute-vm", "argv": ["python3", "-c", "print(1)"]}
+                    req_hash = hashlib.sha256(json.dumps(req, sort_keys=True).encode()).hexdigest()
+                    s.sendall(
+                        encode_json_frame(
+                            FT_SUBMIT,
+                            {
+                                "job_id": str(uuid.uuid4()),
+                                "request_hash": req_hash,
+                                "principal": "agent-a",
+                                "request": req,
+                            },
+                        )
+                    )
+                    exited = None
+                    while exited is None:
+                        try:
+                            ftype, payload = recv_frame(s, timeout=8.0)
+                        except (EOFError, TimeoutError) as exc:
+                            self.fail(
+                                f"supervisor dropped connection instead of emitting Exited{{setup_failed, stage='boot'}} ({exc}); "
+                                f"log:\n{log_path.read_text(errors='replace')}"
+                            )
+                        if ftype == FT_EXITED:
+                            exited = json.loads(payload)
+                    self.assertEqual(exited["reason"], "setup_failed", f"exited={exited}")
+                    self.assertEqual(exited["stage"], "boot", f"exited={exited}")
+                    self.assertEqual(list(vm_dir.iterdir()), [], "vm-dir had leftover job dirs")
+            finally:
+                stop_supervisor(proc, sock_path)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

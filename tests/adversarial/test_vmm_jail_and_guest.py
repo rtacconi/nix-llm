@@ -80,6 +80,9 @@ class VmmJailAndGuestTests(unittest.TestCase):
           except OSError as e:
               result["kvm_ioctl_errno"] = e.errno
 
+          # 5. Check if host stdin/PTY was leaked on fd 0!
+          result["stdin_isatty"] = os.isatty(0)
+
           with open("/vm/probe-result.json", "w") as f:
               json.dump(result, f)
         ''
@@ -151,10 +154,17 @@ class VmmJailAndGuestTests(unittest.TestCase):
             os.write(sync_w, b"x")
             os.close(sync_w)
 
+            # Attach a real PTY slave to fd 0 to test deterministically that vmm.rs
+            # redirects stdin (fd 0) to /dev/null instead of leaking the supervisor's
+            # stdin/TTY into Firecracker (which causes VmmObserverInit TCSETS2 ENOSYS).
+            pty_master, pty_slave = os.openpty()
+
             def setup_child() -> None:
+                os.dup2(pty_slave, 0)
                 os.dup2(report_w, 3)
                 os.dup2(sync_r, 4)
                 os.dup2(spec_r, 5)
+                os.set_inheritable(0, True)
                 os.set_inheritable(3, True)
                 os.set_inheritable(4, True)
                 os.set_inheritable(5, True)
@@ -178,11 +188,15 @@ class VmmJailAndGuestTests(unittest.TestCase):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
+            os.close(pty_slave)
             os.close(report_w)
             os.close(sync_r)
             os.close(spec_r)
 
-            _, stderr = proc.communicate(timeout=10)
+            try:
+                _, stderr = proc.communicate(timeout=10)
+            finally:
+                os.close(pty_master)
             report_data = os.read(report_r, 4096).decode("utf-8", errors="replace")
             os.close(report_r)
 
@@ -209,6 +223,11 @@ class VmmJailAndGuestTests(unittest.TestCase):
                 res.get("kvm_api_version"),
                 12,
                 f"VMM jail blocked ioctl(/dev/kvm, KVM_GET_API_VERSION) (missing Landlock AccessFs::IoctlDev on ABI>=5?): {res}",
+            )
+            self.assertFalse(
+                res.get("stdin_isatty"),
+                "VMM jail leaked host stdin/TTY on fd 0 instead of redirecting fd 0 to /dev/null! "
+                "When supervisor runs on a TTY, Firecracker calls TCSETS2 on fd 0 and crashes with VmmObserverInit(Error(38)).",
             )
         finally:
             shutil.rmtree(tmp, ignore_errors=True)

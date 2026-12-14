@@ -492,6 +492,47 @@ asyncio.run(main())
             "checks.x86_64-linux.microvm never submits a single microVM job (tests 13-37 are absent)!",
         )
 
+    def test_rust_fmt_and_clippy_pass(self) -> None:
+        """Design §5 (.github/workflows/ci.yml): `cargo fmt --all -- --check` and
+        `cargo clippy --workspace --all-targets -- -D warnings` must both pass."""
+        with self.subTest("cargo-fmt"):
+            fmt = subprocess.run(
+                ["nix", "develop", "-c", "cargo", "fmt", "--all", "--", "--check"],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                fmt.returncode,
+                0,
+                f"cargo fmt --all -- --check failed (CI check job will fail):\n{fmt.stdout[:2000]}\n{fmt.stderr[:2000]}",
+            )
+        with self.subTest("cargo-clippy"):
+            clippy = subprocess.run(
+                [
+                    "nix",
+                    "develop",
+                    "-c",
+                    "cargo",
+                    "clippy",
+                    "--workspace",
+                    "--all-targets",
+                    "--",
+                    "-D",
+                    "warnings",
+                ],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                clippy.returncode,
+                0,
+                f"cargo clippy -D warnings failed (CI check job will fail):\n{clippy.stdout[:2000]}\n{clippy.stderr[:2000]}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
