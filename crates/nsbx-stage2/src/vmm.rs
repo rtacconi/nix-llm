@@ -93,12 +93,17 @@ fn main_(spec: VmSpec, id: &str) -> Result<(), Error> {
         let root = nsbx_sys::open_opath(c"/")?;
         nsbx_sys::mount_flags(root.as_raw_fd(), true, true, false, false)?;
     }
-    // stdout/stderr go to /dev/null; the warden reads only the vsock sockets.
+    // stdin, stdout and stderr go to /dev/null; the warden reads only the
+    // vsock sockets. fd 0 must be redirected too, or Firecracker inherits the
+    // host stdin / controlling TTY, detects `isatty(0)`, tries ioctl(TCSETS2)
+    // and aborts when the seccomp filter returns ENOSYS (design §3.3, Test 24).
     // `dup2` closes its `from` fd, so hand it ownership via `into_raw_fd`.
-    let null = nsbx_sys::open_rw(c"/dev/null")?;
-    let _ = nsbx_sys::dup2(null.into_raw_fd(), 1);
+    let null0 = nsbx_sys::open_rw(c"/dev/null")?;
+    nsbx_sys::dup2(null0.into_raw_fd(), 0)?;
+    let null1 = nsbx_sys::open_rw(c"/dev/null")?;
+    nsbx_sys::dup2(null1.into_raw_fd(), 1)?;
     let null2 = nsbx_sys::open_rw(c"/dev/null")?;
-    let _ = nsbx_sys::dup2(null2.into_raw_fd(), 2);
+    nsbx_sys::dup2(null2.into_raw_fd(), 2)?;
 
     // Confine, then exec the VMM. In production the process becomes namespace
     // uid 1000; in dev mode it stays uid 0 with every capability cleared.
