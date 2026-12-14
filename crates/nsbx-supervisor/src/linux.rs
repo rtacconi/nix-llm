@@ -55,6 +55,21 @@ pub fn run() -> Result<(), String> {
                 vmm_seccomp: Vec::new(),
             };
             crate::vm::check_host(&host)?;
+            // §3.2 steps 4-5 need the policy and runtime inputs. When the
+            // operator supplied them all, tie each microVM profile and check
+            // its vcpus too (design §2.5, Test 16).
+            if let (Some(policy_dir), Some(seccomp), Some(etc)) = (
+                cfg.policy.as_deref(),
+                cfg.seccomp.as_deref(),
+                cfg.etc.as_deref(),
+            ) && !cfg.runtimes.is_empty()
+            {
+                let policy = PolicyBundle::load_dir(policy_dir).map_err(|e| e.to_string())?;
+                let vmm_seccomp =
+                    nsbx_policy::bpf::compile_vmm(seccomp).map_err(|e| e.to_string())?;
+                let vmm_sha = nsbx_policy::bpf::vmm_sha256(&vmm_seccomp);
+                check_microvm_profiles(&policy, &cfg.runtimes, seccomp, etc, &vmm_sha, vcpus_max)?;
+            }
         }
         return finish_check(&gaps, cfg.strict);
     }
@@ -96,36 +111,14 @@ pub fn run() -> Result<(), String> {
         crate::vm::check_host(&host)?;
         // Each microVM profile's co-built `policy.json.vm` must tie, and its
         // vcpus must fit within --vcpus-max (design §3.2 steps 4 and 5).
-        for (name, path) in &cfg.runtimes {
-            let Some(profile) = policy.get(name) else {
-                continue;
-            };
-            if profile.backend != Backend::Microvm {
-                continue;
-            }
-            let tied = tie_runtime(path, name, profile, &seccomp, &etc)?;
-            let Some(vm) = tied.vm.as_ref() else {
-                return Err(format!(
-                    "microvm profile {name} has no policy.json vm object"
-                ));
-            };
-            if vm.vmm_seccomp_sha256 != vmm_sha {
-                return Err(format!(
-                    "microvm profile {name}: vmm seccomp hash {} does not match compiled {vmm_sha}",
-                    vm.vmm_seccomp_sha256
-                ));
-            }
-            let vcpus = profile
-                .vm
-                .ok_or_else(|| format!("microvm profile {name} has no [vm] table"))?
-                .vcpus;
-            if vcpus > host.vcpus_max {
-                return Err(format!(
-                    "microvm profile {name} asks for {vcpus} vcpus, above --vcpus-max {}",
-                    host.vcpus_max
-                ));
-            }
-        }
+        check_microvm_profiles(
+            &policy,
+            &cfg.runtimes,
+            &seccomp,
+            &etc,
+            &vmm_sha,
+            host.vcpus_max,
+        )?;
         Some(host)
     } else {
         None
@@ -179,6 +172,50 @@ fn finish_check(gaps: &[String], strict: bool) -> Result<(), String> {
         return Err(gaps.join("; "));
     }
     println!("insecure_dev_mode");
+    Ok(())
+}
+
+/// §3.2 steps 4-5: every microVM profile's co-built `policy.json.vm` must tie
+/// (store paths exist, hashes match, the VMM seccomp hash matches) and its
+/// `vcpus` must fit within `--vcpus-max`. A failed check refuses the whole
+/// start, not just the microVM profiles (design §2.5, §3.2, Test 16).
+fn check_microvm_profiles(
+    policy: &PolicyBundle,
+    runtimes: &BTreeMap<String, String>,
+    seccomp: &Path,
+    etc: &Path,
+    vmm_sha: &str,
+    vcpus_max: u32,
+) -> Result<(), String> {
+    for (name, path) in runtimes {
+        let Some(profile) = policy.get(name) else {
+            continue;
+        };
+        if profile.backend != Backend::Microvm {
+            continue;
+        }
+        let tied = tie_runtime(path, name, profile, seccomp, etc)?;
+        let Some(vm) = tied.vm.as_ref() else {
+            return Err(format!(
+                "microvm profile {name} has no policy.json vm object"
+            ));
+        };
+        if vm.vmm_seccomp_sha256 != vmm_sha {
+            return Err(format!(
+                "microvm profile {name}: vmm seccomp hash {} does not match compiled {vmm_sha}",
+                vm.vmm_seccomp_sha256
+            ));
+        }
+        let vcpus = profile
+            .vm
+            .ok_or_else(|| format!("microvm profile {name} has no [vm] table"))?
+            .vcpus;
+        if vcpus > vcpus_max {
+            return Err(format!(
+                "microvm profile {name} asks for {vcpus} vcpus, above --vcpus-max {vcpus_max}",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -415,6 +452,7 @@ struct Live {
     backend: msg::Backend,
     vm: bool,
     started_sent: bool,
+    boot_at: Option<Instant>,
     status_buf: Vec<u8>,
     vm_setup_failed: Option<String>,
     vm_exit: Option<String>,
@@ -678,6 +716,7 @@ fn start_job(fd: i32, submit: &Submit, host: &Host<'_>) -> Result<Option<Live>, 
         backend: msg::Backend::Namespace,
         vm: false,
         started_sent: true,
+        boot_at: None,
         status_buf: Vec::new(),
         vm_setup_failed: None,
         vm_exit: None,
@@ -877,6 +916,7 @@ fn start_microvm_job(
         backend: msg::Backend::Microvm,
         vm: true,
         started_sent: false,
+        boot_at: Some(started + Duration::from_millis(vm_cfg.boot_timeout_ms)),
         status_buf: Vec::new(),
         vm_setup_failed: None,
         vm_exit: None,
@@ -886,6 +926,19 @@ fn start_microvm_job(
 }
 
 fn pump(sock: i32, job: &mut Live) -> Result<(), String> {
+    // The microVM boot deadline spans VMM exec to the guest's setup record, not
+    // just the vsock connect (design §2.1, §3.8). A guest that connects vsock
+    // and then hangs before writing {"setup":true} is killed here as a boot
+    // failure instead of waiting for wall_timeout_ms.
+    if job.vm
+        && !job.started_sent
+        && job.vm_setup_failed.is_none()
+        && job.boot_at.is_some_and(|at| Instant::now() >= at)
+    {
+        job.vm_setup_failed = Some("boot".into());
+        job.started_sent = true;
+        let _ = job.box_.job.kill();
+    }
     if Instant::now() >= job.wall_at && !job.wall_hit {
         job.wall_hit = true;
         if job.vm {
@@ -1206,6 +1259,10 @@ fn finish_vm(
             Some("vmm_seccomp".into()),
             None,
         )
+    } else if warden_failed {
+        // A dead warden makes every guest-reported cause (oom, signal, exit
+        // code) untrustworthy, so it outranks them (design §3.6 F12).
+        (TerminationReason::SandboxDied, None, None)
     } else if guest_oom {
         (TerminationReason::Oom, None, None)
     } else if capped {
@@ -1214,8 +1271,6 @@ fn finish_vm(
         (TerminationReason::SeccompKill, None, None)
     } else if signal.is_some() {
         (TerminationReason::Signaled, None, None)
-    } else if warden_failed {
-        (TerminationReason::SandboxDied, None, None)
     } else if let Some(code) = exit_code {
         (TerminationReason::Exited, None, Some(code))
     } else {
