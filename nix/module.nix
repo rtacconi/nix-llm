@@ -102,6 +102,11 @@ in
         description = "NixSandbox microVM supervisor";
         after = [ "nsbx-idmap.socket" ];
         requires = [ "nsbx-idmap.socket" ];
+        # The unit already delegates its cgroup subtree via Delegate=yes, so the
+        # supervisor must not re-exec itself through `systemd-run --user --scope`
+        # (it runs as the system user `nsbx`, which has no user bus). ensure_delegated()
+        # short-circuits when NSBX_DELEGATED is set (design §2.8).
+        environment.NSBX_DELEGATED = "1";
         serviceConfig = {
           # A single command string, not a list (a list would emit one
           # ExecStart= line per element, which systemd rejects) (design §2.8).
