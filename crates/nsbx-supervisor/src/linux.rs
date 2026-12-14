@@ -256,6 +256,14 @@ fn serve(stream: &UnixStream, host: &Host<'_>) -> Result<(), String> {
 fn release(job: Live) {
     let _ = job.box_.job.kill();
     let _ = job.box_.job.wait_empty(Duration::from_secs(2));
+    // `finish`/`finish_vm` already reaped both children once the job reached a
+    // terminal state. On any other teardown path (client disconnect, cancel
+    // mid-run, supervisor stop) the stage-2/VMM and warden children are still
+    // unreaped, so reap them here to avoid leaking zombies (design §3.7 step 2).
+    if !job.finished {
+        let _ = nsbx_sys::wait_pidfd(job.box_.pidfd.as_raw_fd());
+        let _ = nsbx_sys::wait_pidfd(job.warden.as_raw_fd());
+    }
     let _ = job.box_.job.remove();
     if let Some((dir, id)) = &job.vm_cleanup {
         crate::vm::remove_job_dir(dir, id);
@@ -857,6 +865,10 @@ fn start_microvm_job(
                 // the socket open for the next job.
                 let _ = running.job.kill();
                 let _ = running.job.wait_empty(Duration::from_secs(2));
+                // Reap the jail init (now firecracker) through its pidfd so a
+                // boot timeout does not leak a <defunct> child (design §3.3
+                // step 4 undo: `cgroup.kill, reap`).
+                let _ = nsbx_sys::wait_pidfd(running.pidfd.as_raw_fd());
                 let _ = running.job.remove();
                 crate::vm::remove_job_dir(&vm_host.vm_dir, &id);
                 let payload =
@@ -870,6 +882,7 @@ fn start_microvm_job(
         Err(err) => {
             let _ = running.job.kill();
             let _ = running.job.wait_empty(Duration::from_secs(2));
+            let _ = nsbx_sys::wait_pidfd(running.pidfd.as_raw_fd());
             let _ = running.job.remove();
             crate::vm::remove_job_dir(&vm_host.vm_dir, &id);
             return Err(err);
