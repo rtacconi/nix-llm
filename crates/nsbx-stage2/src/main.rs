@@ -270,6 +270,11 @@ pub(crate) fn parse_spec(text: &str) -> Result<Spec, String> {
                         .parse()
                         .map_err(|_| "pids".to_string())?;
                 }
+                "memory" => {
+                    memory_bytes = next_line(&mut lines)?
+                        .parse()
+                        .map_err(|_| "memory_bytes".to_string())?;
+                }
                 other => return Err(format!("unexpected spec line {other}")),
             }
         }

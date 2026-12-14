@@ -708,6 +708,11 @@ fn start_microvm_job(
     spec.push_str("pids\n");
     spec.push_str(&pids.to_string());
     spec.push('\n');
+    // The guest bounds its workload cgroup with this; the VM's mem_size_mib is
+    // the outer bound, and this is the guest-internal limit.
+    spec.push_str("memory\n");
+    spec.push_str(&memory.to_string());
+    spec.push('\n');
     send_json(
         fd,
         FrameType::Accepted,

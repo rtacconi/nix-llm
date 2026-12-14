@@ -15,47 +15,29 @@ const STDOUT_PORT: u32 = 1025;
 const STDERR_PORT: u32 = 1026;
 
 pub fn run() {
-    eprintln!("guest-stage2: starting");
     let spec = match read_spec() {
         Ok(spec) => spec,
-        Err(err) => {
-            eprintln!("guest-stage2: read_spec failed: {err}");
-            fail_setup(&err);
-        }
+        Err(err) => fail_setup(&err),
     };
     if let Err(err) = main_(spec) {
-        eprintln!("guest-stage2: main failed: {err}");
         fail_setup(&err.to_string());
     }
 }
 
 fn main_(spec: Spec) -> Result<(), Error> {
-    eprintln!("guest-stage2: mounting");
     mount_guest(&spec)?;
-    eprintln!("guest-stage2: landlock abi");
     if nsbx_sys::landlock_abi()? < 3 {
         return Err(Error::from_io(
             "features",
             std::io::Error::other("Landlock ABI is below 3"),
         ));
     }
-    // Debug: report the virtio devices the guest sees.
-    if let Ok(dir) = std::fs::read_dir("/sys/bus/virtio/devices") {
-        for e in dir.flatten() {
-            eprintln!(
-                "guest-stage2: virtio dev {}",
-                e.file_name().to_string_lossy()
-            );
-        }
-    }
     // Connect the three vsock ports. The status connection carries the setup
     // record first and the exit record last; stdout/stderr are the workload's.
-    eprintln!("guest-stage2: vsock connect");
     let status = nsbx_sys::vsock_connect(VSOCK_CID, STATUS_PORT)?;
     let stdout = nsbx_sys::vsock_connect(VSOCK_CID, STDOUT_PORT)?;
     let stderr = nsbx_sys::vsock_connect(VSOCK_CID, STDERR_PORT)?;
     // Compile the workload seccomp from the baked sources before any drop.
-    eprintln!("guest-stage2: compile seccomp");
     let programs = compile_profile(&spec)?;
     // The workload cgroup: guest RAM minus headroom, with no swap and
     // oom.group so a guest OOM kills the workload, not the guest (design §3.5).
@@ -63,7 +45,6 @@ fn main_(spec: Spec) -> Result<(), Error> {
         .memory_bytes
         .saturating_sub(spec.storage.headroom_bytes);
     setup_workload_cgroup(guest_mem, spec.pids)?;
-    eprintln!("guest-stage2: setup done, forking");
     write_all(status.as_raw_fd(), b"{\"setup\":true}\n")?;
 
     let pid = nsbx_sys::fork_process()?;
@@ -144,10 +125,32 @@ fn child(
         CString::new("LANG=C").expect("env"),
     ];
     let _ = nsbx_sys::close_range(3, u32::MAX);
-    let Some(path) = spec.argv.first() else {
+    if spec.argv.is_empty() {
         return Err(Error::from_io("exec", std::io::Error::other("empty argv")));
-    };
-    Err(nsbx_sys::execve(path, &spec.argv, &env))
+    }
+    // The profile names executables as bare file names; the guest exposes them
+    // under /bin. Resolve argv[0] so execve does not have to search PATH.
+    let mut resolved = Vec::with_capacity(spec.argv.len());
+    for (i, arg) in spec.argv.iter().enumerate() {
+        if i == 0 {
+            let s = arg.to_str().map_err(|_| {
+                Error::from_io("exec", std::io::Error::other("argv[0] is not utf-8"))
+            })?;
+            if s.contains('/') {
+                resolved.push(arg.clone());
+            } else {
+                resolved.push(
+                    CString::new(format!("/bin/{s}")).map_err(|_| {
+                        Error::from_io("exec", std::io::Error::other("nul in argv"))
+                    })?,
+                );
+            }
+        } else {
+            resolved.push(arg.clone());
+        }
+    }
+    let path = &resolved[0];
+    Err(nsbx_sys::execve(path, &resolved, &env))
 }
 
 fn mount_guest(spec: &Spec) -> Result<(), Error> {
@@ -184,15 +187,28 @@ fn mount_guest(spec: &Spec) -> Result<(), Error> {
 }
 
 fn setup_workload_cgroup(mem: u64, pids: u32) -> Result<(), Error> {
-    std::fs::create_dir_all("/.nsbx/cg/workload").map_err(|e| Error::from_io("cgroup", e))?;
-    let write = |name: &str, body: &str| -> Result<(), Error> {
-        std::fs::write(format!("/.nsbx/cg/workload/{name}"), body)
-            .map_err(|e| Error::from_io("cgroup", e))
+    let write = |path: &str, body: &str| -> Result<(), Error> {
+        std::fs::write(path, body).map_err(|e| Error::from_io("cgroup", e))
     };
-    write("memory.max", &mem.to_string())?;
-    write("memory.swap.max", "0")?;
-    write("memory.oom.group", "1")?;
-    write("pids.max", &pids.to_string())?;
+    // Enable the controllers this kernel provides before creating the child,
+    // otherwise the child's control files do not exist.
+    let controllers = std::fs::read_to_string("/.nsbx/cg/cgroup.controllers").unwrap_or_default();
+    let mut enable = String::new();
+    for name in ["memory", "pids", "cpu"] {
+        if controllers.split_whitespace().any(|c| c == name) {
+            enable.push('+');
+            enable.push_str(name);
+            enable.push(' ');
+        }
+    }
+    if !enable.is_empty() {
+        let _ = write("/.nsbx/cg/cgroup.subtree_control", enable.trim());
+    }
+    std::fs::create_dir_all("/.nsbx/cg/workload").map_err(|e| Error::from_io("cgroup", e))?;
+    write("/.nsbx/cg/workload/memory.max", &mem.to_string())?;
+    write("/.nsbx/cg/workload/memory.swap.max", "0")?;
+    write("/.nsbx/cg/workload/memory.oom.group", "1")?;
+    write("/.nsbx/cg/workload/pids.max", &pids.to_string())?;
     Ok(())
 }
 
@@ -314,7 +330,6 @@ fn add_rule(
 
 fn read_spec() -> Result<Spec, String> {
     let data = std::fs::read("/dev/vdb").map_err(|e| e.to_string())?;
-    eprintln!("guest-stage2: read {} spec bytes", data.len());
     // The spec drive is a regular file presented as a block device, so
     // Firecracker zero-pads it to the block size. Strip the padding.
     let end = data.iter().position(|&b| b == 0).unwrap_or(data.len());

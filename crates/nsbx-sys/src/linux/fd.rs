@@ -56,8 +56,8 @@ pub fn ioctl(fd: RawFd, request: u64, arg: u64) -> Result<i64, Error> {
 /// `AF_VSOCK` is 40 on Linux and not exposed by the `libc` crate everywhere.
 pub const AF_VSOCK: i32 = 40;
 
-/// `struct sockaddr_vm`: family, reserved, big-endian port and cid, then zero
-/// padding to `sizeof(struct sockaddr)` (16 bytes).
+/// `struct sockaddr_vm`: family, reserved, port and cid in **host byte order**,
+/// then zero padding to `sizeof(struct sockaddr)` (16 bytes).
 #[repr(C)]
 pub struct SockAddrVm {
     pub family: u16,
@@ -68,7 +68,8 @@ pub struct SockAddrVm {
 }
 
 /// Connect a stream socket to `(cid, port)` in the vsock address family. The
-/// port and cid are stored big-endian, as the kernel expects.
+/// `sockaddr_vm` port and cid are in host byte order; the kernel's vsock
+/// transport converts them to the wire format itself.
 pub fn vsock_connect(cid: u32, port: u32) -> Result<OwnedFd, Error> {
     // SAFETY: `socket(AF_VSOCK, SOCK_STREAM, 0)` returns a fresh owned fd.
     let fd = unsafe { libc::socket(AF_VSOCK, libc::SOCK_STREAM, 0) };
@@ -78,8 +79,8 @@ pub fn vsock_connect(cid: u32, port: u32) -> Result<OwnedFd, Error> {
     let addr = SockAddrVm {
         family: AF_VSOCK as u16,
         reserved: 0,
-        port: port.to_be(),
-        cid: cid.to_be(),
+        port,
+        cid,
         zero: [0; 4],
     };
     // SAFETY: `addr` is a valid sockaddr_vm and `fd` is a fresh socket.
