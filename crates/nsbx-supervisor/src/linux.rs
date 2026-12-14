@@ -243,18 +243,18 @@ fn serve_loop(stream: &UnixStream, host: &Host<'_>, live: &mut Option<Live>) -> 
     loop {
         if let Some(job) = live.as_mut() {
             pump(fd, job)?;
-            if job.finished {
-                let payload = job.result.clone();
-                let id = job.id.clone();
-                let hash = job.hash.clone();
-                done.insert(id, (hash, payload.clone()));
-                send_raw(fd, &payload)?;
-            }
         }
+        // Tear down before sending the terminal frame: the client observes the
+        // result only after the job directory and cgroup are gone (design §3.7,
+        // Test 32's "no leftover" check), so the cleanup must not race the send.
         if live.as_ref().is_some_and(|job| job.finished) {
-            if let Some(job) = live.take() {
-                release(job);
-            }
+            let job = live.take().expect("checked");
+            let payload = job.result.clone();
+            let id = job.id.clone();
+            let hash = job.hash.clone();
+            release(job);
+            done.insert(id, (hash, payload.clone()));
+            send_raw(fd, &payload)?;
         }
         if buf.is_empty() {
             partial_at = None;

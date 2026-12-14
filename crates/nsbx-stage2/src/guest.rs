@@ -105,6 +105,14 @@ fn main_(spec: Spec) -> Result<(), Error> {
     line.push_str("]}\n");
     write_all(status.as_raw_fd(), line.as_bytes())?;
     let _ = nsbx_sys::sync_all();
+    // The exit record is written into the virtio-vsock ring, which Firecracker
+    // drains asynchronously into the host Unix socket. Rebooting immediately
+    // races that drain: the guest reset tears the VM down before the record is
+    // forwarded, so the host sees EOF and reports `sandbox_died` instead of the
+    // exit. Give Firecracker a beat to flush before resetting. The host kills
+    // the VM as soon as it reads the record, so this sleep is only a fallback
+    // grace period in the normal case (design §3.5 step 9).
+    std::thread::sleep(std::time::Duration::from_millis(100));
     // `reboot=k` on the command line makes Firecracker exit on the reset.
     let _ = reboot();
     Ok(())
