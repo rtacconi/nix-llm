@@ -9,6 +9,7 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import time
 import unittest
 import uuid
 from pathlib import Path
@@ -656,6 +657,111 @@ class SupervisorMicrovmTests(unittest.TestCase):
                         f"nsbx-supervisor (pid {sup_pid}) leaked unreaped zombie VMM child after boot timeout "
                         f"(missing wait_pidfd on running.pidfd): {zombies}",
                     )
+            finally:
+                stop_supervisor(proc, sock_path)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_disconnect_with_full_warden_pipe_does_not_deadlock_supervisor(self) -> None:
+        """Design §3.7 & Test 19/32: if a client disconnects mid-job while the workload has
+        exhausted the initial credit window and filled the warden->supervisor stdout pipe,
+        `release()` must close the output pipes (or kill warden) before `wait_pidfd(warden)`,
+        otherwise the single-threaded supervisor permanently deadlocks."""
+        vm_rt = nix_build_out(".#python-compute-vm")
+        etc_path = (vm_rt / "etc").resolve()
+        tmp = Path(tempfile.mkdtemp(prefix="nsbx-adv-deadlock-", dir="/tmp"))
+        try:
+            vm_dir = tmp / "vm"
+            vm_dir.mkdir(mode=0o700)
+            os.chmod(vm_dir, 0o700)
+            principals = tmp / "principals.json"
+            principals.write_text(json.dumps([{"id": "agent-a", "profiles": ["python-compute-vm"]}]))
+            sock_path = tmp / "s.sock"
+            log_path = tmp / "sup.log"
+
+            proc = start_supervisor(
+                self.bin_dir,
+                [
+                    "--policy",
+                    str(REPO_ROOT / "policy" / "profiles"),
+                    "--seccomp",
+                    str(REPO_ROOT / "policy" / "seccomp"),
+                    "--principals",
+                    str(principals),
+                    "--etc",
+                    str(etc_path),
+                    "--runtime",
+                    f"python-compute-vm={vm_rt}",
+                    "--microvm",
+                    "--vm-dir",
+                    str(vm_dir),
+                    "--vcpus-max",
+                    "2",
+                ],
+                sock_path,
+                log_path,
+                wait_timeout=20.0,
+            )
+            try:
+                # Client 1: submit a job that writes 512 KiB to stdout without sending any
+                # Credit frames. Supervisor drains 16 KiB (INITIAL_WINDOW), stops reading
+                # job.box_.stdout, and nsbx-warden blocks in write(STDOUT_OUT) once the 64 KiB
+                # kernel pipe buffer fills.
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s1:
+                    s1.connect(str(sock_path))
+                    s1.sendall(encode_json_frame(FT_HELLO, {"proto": [1], "client": "adv-1"}))
+                    ftype, _ = recv_frame(s1)
+                    self.assertEqual(ftype, FT_HELLO_ACK)
+
+                    req = {
+                        "profile": "python-compute-vm",
+                        "argv": [
+                            "python3",
+                            "-c",
+                            "import sys, time; sys.stdout.write('A' * 524288); sys.stdout.flush(); time.sleep(30)",
+                        ],
+                    }
+                    req_hash = hashlib.sha256(json.dumps(req, sort_keys=True).encode()).hexdigest()
+                    s1.sendall(
+                        encode_json_frame(
+                            FT_SUBMIT,
+                            {
+                                "job_id": str(uuid.uuid4()),
+                                "request_hash": req_hash,
+                                "principal": "agent-a",
+                                "request": req,
+                            },
+                        )
+                    )
+                    received_output = 0
+                    deadline = time.monotonic() + 15.0
+                    while received_output < 16384 and time.monotonic() < deadline:
+                        ftype, payload = recv_frame(s1, timeout=5.0)
+                        if ftype == FT_OUTPUT:
+                            received_output += len(payload) - 25
+                    self.assertGreaterEqual(
+                        received_output,
+                        16384,
+                        "expected to exhaust initial 16 KiB credit window before disconnect",
+                    )
+                    # Give warden a beat to fill the 64 KiB pipe and block on write(STDOUT_OUT).
+                    time.sleep(0.3)
+                # s1 is now closed! Supervisor enters release(job).
+
+                # Client 2: supervisor must finish teardown and accept a new connection promptly.
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s2:
+                    s2.settimeout(5.0)
+                    s2.connect(str(sock_path))
+                    s2.sendall(encode_json_frame(FT_HELLO, {"proto": [1], "client": "adv-2"}))
+                    try:
+                        ftype, _ = recv_frame(s2, timeout=5.0)
+                    except (TimeoutError, socket.timeout) as exc:
+                        self.fail(
+                            f"nsbx-supervisor permanently deadlocked in release() after client disconnect "
+                            f"with full warden output pipe ({exc}); log:\n"
+                            f"{log_path.read_text(errors='replace')}"
+                        )
+                    self.assertEqual(ftype, FT_HELLO_ACK)
             finally:
                 stop_supervisor(proc, sock_path)
         finally:
