@@ -396,6 +396,8 @@ struct Live {
     started: Instant,
     wall_at: Instant,
     wall_hit: bool,
+    cpu_budget_ms: u64,
+    cpu_hit: bool,
     epoch: Epoch,
     ticket: Ticket,
     cancel: Option<Instant>,
@@ -549,6 +551,7 @@ fn start_job(fd: i32, submit: &Submit, host: &Host<'_>) -> Result<Live, String> 
         .as_u64()
         .unwrap_or(512 * 1024 * 1024);
     let wall_ms = effective["limits"]["wall_ms"].as_u64().unwrap_or(60_000);
+    let cpu_ms = effective["limits"]["cpu_ms"].as_u64().unwrap_or(0);
     let output_cap = effective["limits"]["output_bytes"]
         .as_u64()
         .unwrap_or(1024 * 1024);
@@ -645,6 +648,8 @@ fn start_job(fd: i32, submit: &Submit, host: &Host<'_>) -> Result<Live, String> 
         started,
         wall_at: started + Duration::from_millis(wall_ms),
         wall_hit: false,
+        cpu_budget_ms: cpu_ms,
+        cpu_hit: false,
         epoch,
         ticket,
         cancel: None,
@@ -705,6 +710,7 @@ fn start_microvm_job(
         .as_u64()
         .unwrap_or(512 * 1024 * 1024);
     let wall_ms = effective["limits"]["wall_ms"].as_u64().unwrap_or(60_000);
+    let cpu_ms = effective["limits"]["cpu_ms"].as_u64().unwrap_or(0);
     let output_cap = effective["limits"]["output_bytes"]
         .as_u64()
         .unwrap_or(1024 * 1024);
@@ -834,6 +840,8 @@ fn start_microvm_job(
         started,
         wall_at: started + Duration::from_millis(wall_ms),
         wall_hit: false,
+        cpu_budget_ms: cpu_ms,
+        cpu_hit: false,
         epoch,
         ticket,
         cancel: None,
@@ -873,6 +881,18 @@ fn pump(sock: i32, job: &mut Live) -> Result<(), String> {
         && Instant::now() >= deadline
     {
         let _ = job.box_.job.kill();
+    }
+    // CPU budget (design §3.6): poll the cgroup's `cpu.stat` (which includes
+    // VMM overhead for a microVM job) and kill when the summed user+system time
+    // reaches `limits.cpu_ms`.
+    if job.cpu_budget_ms > 0 && !job.cpu_hit {
+        if let Ok((user_us, sys_us)) = job.box_.job.cpu_usage() {
+            let total_us = user_us.saturating_add(sys_us);
+            if total_us >= job.cpu_budget_ms.saturating_mul(1000) {
+                job.cpu_hit = true;
+                let _ = job.box_.job.kill();
+            }
+        }
     }
     let mut polls = Vec::new();
     if job.credit > 0 && job.out_open {
@@ -1035,9 +1055,13 @@ fn drain(sock: i32, job: &mut Live, stdout: bool) -> Result<bool, String> {
 
 fn finish(sock: i32, job: &mut Live) -> Result<(), String> {
     let waited = nsbx_sys::wait_pidfd(job.box_.pidfd.as_raw_fd()).map_err(|e| e.to_string())?;
-    let _ = nsbx_sys::wait_pidfd(job.warden.as_raw_fd());
+    // The warden must exit 0: a non-zero exit (or a signal) means it rejected a
+    // malformed record or crashed, which is a security event, not a clean exit
+    // (design §3.6 F12, §3.8, Test 38).
+    let warden_wait = nsbx_sys::wait_pidfd(job.warden.as_raw_fd());
+    let warden_failed = !matches!(&warden_wait, Ok(w) if w.exited() && w.exit_code() == Some(0));
     if job.vm {
-        return finish_vm(sock, job, waited.exit_code());
+        return finish_vm(sock, job, waited.exit_code(), warden_failed);
     }
     let mut status_buf = Vec::new();
     loop {
@@ -1063,9 +1087,11 @@ fn finish(sock: i32, job: &mut Live) -> Result<(), String> {
     let (reason, exit_code) = termination(
         failure.is_some(),
         job.wall_hit,
+        job.cpu_hit,
         job.cancel.is_some(),
         oom_kills > 0,
         capped,
+        warden_failed,
         waited.exit_code(),
     );
     let result = ResultV1 {
@@ -1101,7 +1127,7 @@ fn finish(sock: i32, job: &mut Live) -> Result<(), String> {
     Ok(())
 }
 
-fn finish_vm(sock: i32, job: &mut Live, _vmm_exit: Option<i32>) -> Result<(), String> {
+fn finish_vm(sock: i32, job: &mut Live, _vmm_exit: Option<i32>, warden_failed: bool) -> Result<(), String> {
     // Drain any status record that raced the VMM exit.
     let _ = process_vm_status(sock, job);
     let mut exit_code = None;
@@ -1135,6 +1161,8 @@ fn finish_vm(sock: i32, job: &mut Live, _vmm_exit: Option<i32>) -> Result<(), St
         (TerminationReason::SetupFailed, failure, exit_code)
     } else if job.wall_hit {
         (TerminationReason::WallTimeout, None, None)
+    } else if job.cpu_hit {
+        (TerminationReason::CpuBudget, None, None)
     } else if job.cancel.is_some() {
         (TerminationReason::Cancelled, None, None)
     } else if host_oom {
@@ -1147,6 +1175,8 @@ fn finish_vm(sock: i32, job: &mut Live, _vmm_exit: Option<i32>) -> Result<(), St
         (TerminationReason::SeccompKill, None, None)
     } else if signal.is_some() {
         (TerminationReason::Signaled, None, None)
+    } else if warden_failed {
+        (TerminationReason::SandboxDied, None, None)
     } else if let Some(code) = exit_code {
         (TerminationReason::Exited, None, Some(code))
     } else {
@@ -1207,17 +1237,23 @@ fn setup_failure(report: &str) -> Option<String> {
 fn termination(
     setup_failed: bool,
     wall: bool,
+    cpu: bool,
     cancel: bool,
     oom: bool,
     output_capped: bool,
+    warden_failed: bool,
     exit: Option<i32>,
 ) -> (TerminationReason, Option<i32>) {
     if setup_failed {
         (TerminationReason::SetupFailed, exit)
     } else if wall {
         (TerminationReason::WallTimeout, None)
+    } else if cpu {
+        (TerminationReason::CpuBudget, None)
     } else if cancel && exit.is_none() {
         (TerminationReason::Cancelled, None)
+    } else if warden_failed {
+        (TerminationReason::SandboxDied, None)
     } else if oom {
         (TerminationReason::Oom, None)
     } else if output_capped {
@@ -1646,21 +1682,35 @@ mod tests {
 
     #[test]
     fn wall_timeout_outranks_a_signal() {
-        let (reason, code) = termination(false, true, true, false, false, None);
+        let (reason, code) = termination(false, true, false, true, false, false, false, None);
         assert_eq!(reason, TerminationReason::WallTimeout);
         assert_eq!(code, None);
     }
 
     #[test]
     fn a_signal_without_a_supervisor_kill_is_sandbox_died() {
-        let (reason, code) = termination(false, false, false, false, false, None);
+        let (reason, code) = termination(false, false, false, false, false, false, false, None);
+        assert_eq!(reason, TerminationReason::SandboxDied);
+        assert_eq!(code, None);
+    }
+
+    #[test]
+    fn cpu_budget_outranks_a_signal() {
+        let (reason, code) = termination(false, false, true, false, false, false, false, None);
+        assert_eq!(reason, TerminationReason::CpuBudget);
+        assert_eq!(code, None);
+    }
+
+    #[test]
+    fn a_warden_failure_is_sandbox_died() {
+        let (reason, code) = termination(false, false, false, false, false, false, true, Some(0));
         assert_eq!(reason, TerminationReason::SandboxDied);
         assert_eq!(code, None);
     }
 
     #[test]
     fn oom_outranks_a_normal_exit_code() {
-        let (reason, _) = termination(false, false, false, true, false, Some(0));
+        let (reason, _) = termination(false, false, false, false, true, false, false, Some(0));
         assert_eq!(reason, TerminationReason::Oom);
     }
 
@@ -1669,7 +1719,7 @@ mod tests {
         let report = "/\n/tmp\nERR chown: Operation not permitted (os error 1)\n";
         let failure = setup_failure(report);
         assert!(failure.is_some());
-        let (reason, code) = termination(failure.is_some(), false, false, false, false, Some(99));
+        let (reason, code) = termination(failure.is_some(), false, false, false, false, false, false, Some(99));
         assert_eq!(reason, TerminationReason::SetupFailed);
         assert_eq!(code, Some(99));
     }
@@ -1720,7 +1770,7 @@ mod tests {
 
     #[test]
     fn a_clean_exit_stays_exited() {
-        let (reason, code) = termination(false, false, false, false, false, Some(0));
+        let (reason, code) = termination(false, false, false, false, false, false, false, Some(0));
         assert_eq!(reason, TerminationReason::Exited);
         assert_eq!(code, Some(0));
     }
