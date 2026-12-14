@@ -389,7 +389,13 @@ fn serve_loop(stream: &UnixStream, host: &Host<'_>, live: &mut Option<Live>) -> 
                         send_error(fd, "job_id was already used with a different request")?;
                         return Ok(());
                     }
-                    *live = start_job(fd, &submit, host)?;
+                    match start_job(fd, &submit, host)? {
+                        JobStart::Live(job) => *live = Some(job),
+                        JobStart::Exited { id, hash, payload } => {
+                            done.insert(id, (hash, payload.clone()));
+                            send_raw(fd, &payload)?;
+                        }
+                    }
                 }
                 FrameType::Credit => {
                     let credit = msg::Credit::parse(&payload).map_err(|e| e.to_string())?;
@@ -427,6 +433,22 @@ fn serve_loop(stream: &UnixStream, host: &Host<'_>, live: &mut Option<Live>) -> 
             }
         }
     }
+}
+
+/// The outcome of accepting a `Submit`. A microVM boot timeout produces a
+/// terminal frame synchronously (there is no live job to pump), which must still
+/// be cached in `done` so a resubmission replays it instead of re-running the
+/// job (design §3.8).
+// The enum is returned once per submission, so the large `Live` payload is not
+// worth boxing.
+#[allow(clippy::large_enum_variant)]
+enum JobStart {
+    Live(Live),
+    Exited {
+        id: String,
+        hash: String,
+        payload: Vec<u8>,
+    },
 }
 
 struct Live {
@@ -479,7 +501,7 @@ struct Host<'a> {
     vm: Option<crate::vm::Host>,
 }
 
-fn start_job(fd: i32, submit: &Submit, host: &Host<'_>) -> Result<Option<Live>, String> {
+fn start_job(fd: i32, submit: &Submit, host: &Host<'_>) -> Result<JobStart, String> {
     let Host {
         policy,
         seccomp,
@@ -693,7 +715,7 @@ fn start_job(fd: i32, submit: &Submit, host: &Host<'_>) -> Result<Option<Live>, 
     )?;
     let epoch = Epoch::new();
     let ticket = epoch.ticket();
-    Ok(Some(Live {
+    Ok(JobStart::Live(Live {
         id: submit.job_id.to_string(),
         hash: submit.request_hash.clone(),
         policy_hash: tied.policy_hash,
@@ -743,7 +765,7 @@ fn start_microvm_job(
     profile: &nsbx_policy::Profile,
     effective: &serde_json::Value,
     tied: &TiedRuntime,
-) -> Result<Option<Live>, String> {
+) -> Result<JobStart, String> {
     let vm_policy = tied
         .vm
         .as_ref()
@@ -873,8 +895,11 @@ fn start_microvm_job(
                 crate::vm::remove_job_dir(&vm_host.vm_dir, &id);
                 let payload =
                     encode_vm_setup_failed(&id, runtime, &tied.policy_hash, "boot", started)?;
-                send_raw(fd, &payload)?;
-                return Ok(None);
+                return Ok(JobStart::Exited {
+                    id: submit.job_id.to_string(),
+                    hash: submit.request_hash.clone(),
+                    payload,
+                });
             }
         };
     let warden = match crate::warden::spawn(stdout, stderr, status, output_cap, true) {
@@ -898,7 +923,7 @@ fn start_microvm_job(
     };
     let epoch = Epoch::new();
     let ticket = epoch.ticket();
-    Ok(Some(Live {
+    Ok(JobStart::Live(Live {
         id: submit.job_id.to_string(),
         hash: submit.request_hash.clone(),
         policy_hash: tied.policy_hash.clone(),
