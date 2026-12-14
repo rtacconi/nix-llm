@@ -70,11 +70,16 @@ def create_app(jobs: JobManager, auth: TokenAuth, policy: Policy) -> Starlette:
             denial = json.loads(e.args[0])
             message = f"{denial['field']}: {denial['hint']}"
             return JSONResponse({"error": {"category": "policy", "message": message, **denial}}, status_code=422)
+        # A disconnected supervisor is always retryable 503, before any
+        # feature-gating decision, so a temporarily disconnected supervisor
+        # never turns a microVM submit into a non-retryable 422 (design §2.7).
+        if not jobs.connected:
+            return _problem(503, "supervisor_unavailable", "the sandbox supervisor is not connected", retryable=True)
         # A microVM profile is only "implemented" when the supervisor reported
         # the backend on; otherwise submission is refused here (design §2.7).
         env = json.loads(policy.environment(req.profile))
         if env.get("implemented", {}).get("microvm"):
-            microvm_on = bool(jobs.features.get("microvm")) if jobs.connected else False
+            microvm_on = bool(jobs.features.get("microvm"))
             if not microvm_on:
                 return _problem(
                     422,
@@ -83,8 +88,6 @@ def create_app(jobs: JobManager, auth: TokenAuth, policy: Policy) -> Starlette:
                     field="backend",
                     requested="microvm",
                 )
-        if not jobs.connected:
-            return _problem(503, "supervisor_unavailable", "the sandbox supervisor is not connected", retryable=True)
         try:
             return await jobs.submit(principal.id, req)
         except Busy:
