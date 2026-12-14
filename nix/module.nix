@@ -121,7 +121,7 @@ in
           Group = "nsbx";
           # Delegate the job cgroup subtree so nsbx-cgroup can create its own
           # cgroups under the unit (design §2.8).
-          Delegate = true;
+          Delegate = "yes";
           KillMode = "control-group";
           NoNewPrivileges = true;
         };
