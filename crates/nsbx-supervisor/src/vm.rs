@@ -260,7 +260,10 @@ fn check_kvm_in_userns() -> Result<(), String> {
     let mut buf = [0u8; 32];
     let n = nsbx_sys::read_fd(out_r.as_raw_fd(), &mut buf).map_err(|e| e.to_string())?;
     let text = String::from_utf8_lossy(&buf[..n]);
-    let vm_fd: i64 = text.trim().parse().map_err(|_| "bad KVM probe result".to_string())?;
+    let vm_fd: i64 = text
+        .trim()
+        .parse()
+        .map_err(|_| "bad KVM probe result".to_string())?;
     if vm_fd < 0 {
         return Err("KVM_CREATE_VM failed inside a slot-mapped user namespace".into());
     }
@@ -406,37 +409,31 @@ pub fn spawn(
         let sync = sync_r.as_raw_fd();
         let spec_fd = spec_r.as_raw_fd();
         let job_fd = job.as_ref().expect("job").as_fd().as_raw_fd();
-        let child = nsbx_sys::clone3(
-            nsbx_sys::CloneFlags::SANDBOX,
-            Some(job_fd),
-            move || {
-                // Linux 6.6 clears the capability sets if this image is replaced
-                // before the uid map exists. The parent writes the map, then the
-                // sync byte; exec only after that keeps namespace-root capabilities
-                // (same as spawn.rs). No pre-dup2 here: stage2_exec installs the
-                // keep-list itself.
-                let mut mapped = [0u8; 1];
-                let _ = nsbx_sys::read_fd(sync, &mut mapped);
-                // No stdout/stderr: Firecracker logs go to /dev/null in the jail.
-                let err = nsbx_sys::stage2_exec(
-                    program_fd,
-                    &[argv0.as_c_str(), argv1.as_c_str(), argv_id.as_c_str()],
-                    report,
-                    sync,
-                    Some(spec_fd),
-                    None,
-                );
-                let _ = nsbx_sys::write_fd(2, err.to_string().as_bytes());
-            },
-        )
+        let child = nsbx_sys::clone3(nsbx_sys::CloneFlags::SANDBOX, Some(job_fd), move || {
+            // Linux 6.6 clears the capability sets if this image is replaced
+            // before the uid map exists. The parent writes the map, then the
+            // sync byte; exec only after that keeps namespace-root capabilities
+            // (same as spawn.rs). No pre-dup2 here: stage2_exec installs the
+            // keep-list itself.
+            let mut mapped = [0u8; 1];
+            let _ = nsbx_sys::read_fd(sync, &mut mapped);
+            // No stdout/stderr: Firecracker logs go to /dev/null in the jail.
+            let err = nsbx_sys::stage2_exec(
+                program_fd,
+                &[argv0.as_c_str(), argv1.as_c_str(), argv_id.as_c_str()],
+                report,
+                sync,
+                Some(spec_fd),
+                None,
+            );
+            let _ = nsbx_sys::write_fd(2, err.to_string().as_bytes());
+        })
         .map_err(|e| e.to_string())?;
         drop(report_w);
         drop(sync_r);
         drop(spec_r);
         drop(program);
-        if let Err(err) = spawn::apply_idmap(&idmap, child.pid, idmap_sock) {
-            return Err(err);
-        }
+        spawn::apply_idmap(&idmap, child.pid, idmap_sock)?;
         write_all(sync_w.as_raw_fd(), b"x")?;
         drop(sync_w);
         nonblock(&report_r)?;

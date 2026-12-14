@@ -120,9 +120,9 @@ pub fn check_vm(vm: &VmPolicy) -> Result<(), String> {
 /// `policy.json`'s hashes pin the store contents; a mutated kernel or image must
 /// be caught before any job runs (V5, Tests 9 & 15).
 pub fn check_vm_files(vm: &VmPolicy) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
-    use sha2::{Digest, Sha256};
 
     // The VMM binary must exist and be executable.
     let vmm = Path::new(&vm.vmm);
@@ -141,9 +141,7 @@ pub fn check_vm_files(vm: &VmPolicy) -> Result<(), String> {
         let digest = Sha256::digest(&data);
         let got: String = digest.iter().map(|b| format!("{b:02x}")).collect();
         if got != *want {
-            return Err(format!(
-                "{what} does not match {path} (computed {got})"
-            ));
+            return Err(format!("{what} does not match {path} (computed {got})"));
         }
     }
     Ok(())

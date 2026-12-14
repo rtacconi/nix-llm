@@ -20,12 +20,11 @@ pub use linux::{
     die_by_seccomp, drop_dev_privileges, dup2, euid, execve, execveat_empty, fd_is_open,
     fork_process, ioctl, kill_pgid, landlock_abi, make_rprivate, map_caller, map_ranges,
     map_ranges_at, map_slot, mount_cgroup2, mount_flags, mount_proc_full, mount_proc_subset,
-    mount_setattr_fd, mount_sysfs, mount_tmpfs, open_opath, open_pid_dir, open_rw,
-    open_tree_clone, openat2, peer_cred, pidfd_open, pidfd_pid, pidfd_send_signal, pipe,
-    pivot_root_detach, poll_in, ppid, prove_slot_map, read_fd, read_proc_file, reap_namespace,
-    reboot_restart, set_no_new_privs, setsid, stage2_exec, sync_all, syscall0,
-    systemd_listen_fd, unshare_mount_ns, vsock_connect, wait_child, wait_child_nohang,
-    wait_pidfd, write_fd,
+    mount_setattr_fd, mount_sysfs, mount_tmpfs, open_opath, open_pid_dir, open_rw, open_tree_clone,
+    openat2, peer_cred, pidfd_open, pidfd_pid, pidfd_send_signal, pipe, pivot_root_detach, poll_in,
+    ppid, prove_slot_map, read_fd, read_proc_file, reap_namespace, reboot_restart,
+    set_no_new_privs, setsid, stage2_exec, sync_all, syscall0, systemd_listen_fd, unshare_mount_ns,
+    vsock_connect, wait_child, wait_child_nohang, wait_pidfd, write_fd,
 };
 
 #[cfg(not(target_os = "linux"))]
@@ -35,10 +34,9 @@ pub use stub::{
     die_by_seccomp, drop_dev_privileges, dup2, euid, execve, execveat_empty, fd_is_open,
     fork_process, ioctl, kill_pgid, landlock_abi, make_rprivate, map_caller, map_ranges,
     map_ranges_at, map_slot, mount_cgroup2, mount_flags, mount_proc_full, mount_proc_subset,
-    mount_setattr_fd, mount_sysfs, mount_tmpfs, open_opath, open_pid_dir, open_rw,
-    open_tree_clone, openat2, peer_cred, pidfd_open, pidfd_pid, pidfd_send_signal, pipe,
-    pivot_root_detach, poll_in, ppid, prove_slot_map, read_fd, read_proc_file, reap_namespace,
-    reboot_restart, set_no_new_privs, setsid, stage2_exec, sync_all, syscall0,
-    systemd_listen_fd, unshare_mount_ns, vsock_connect, wait_child, wait_child_nohang,
-    wait_pidfd, write_fd,
+    mount_setattr_fd, mount_sysfs, mount_tmpfs, open_opath, open_pid_dir, open_rw, open_tree_clone,
+    openat2, peer_cred, pidfd_open, pidfd_pid, pidfd_send_signal, pipe, pivot_root_detach, poll_in,
+    ppid, prove_slot_map, read_fd, read_proc_file, reap_namespace, reboot_restart,
+    set_no_new_privs, setsid, stage2_exec, sync_all, syscall0, systemd_listen_fd, unshare_mount_ns,
+    vsock_connect, wait_child, wait_child_nohang, wait_pidfd, write_fd,
 };

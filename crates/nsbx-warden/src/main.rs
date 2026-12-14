@@ -103,8 +103,13 @@ mod linux {
                 }
             }
             if status_open && nsbx_sys::poll_in(STATUS_IN, 0).map_err(|e| e.to_string())? {
-                status_open =
-                    forward_lines(STATUS_IN, STATUS_OUT, &mut buf, &mut setup_seen, &mut exited)?;
+                status_open = forward_lines(
+                    STATUS_IN,
+                    STATUS_OUT,
+                    &mut buf,
+                    &mut setup_seen,
+                    &mut exited,
+                )?;
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
@@ -161,8 +166,8 @@ mod linux {
         let text = std::str::from_utf8(line)
             .map_err(|_| "status record is not utf-8".to_string())?
             .trim();
-        let value: serde_json::Value = serde_json::from_str(text)
-            .map_err(|_| "malformed status record".to_string())?;
+        let value: serde_json::Value =
+            serde_json::from_str(text).map_err(|_| "malformed status record".to_string())?;
         let is_setup = value.get("setup").is_some();
         let is_exit = value.get("exit").is_some() || value.get("signal").is_some();
         if is_setup && is_exit {

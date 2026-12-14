@@ -1075,7 +1075,13 @@ fn finish(sock: i32, job: &mut Live) -> Result<(), String> {
     let warden_wait = nsbx_sys::wait_pidfd(job.warden.as_raw_fd());
     let warden_failed = !matches!(&warden_wait, Ok(w) if w.exited() && w.exit_code() == Some(0));
     if job.vm {
-        return finish_vm(sock, job, waited.exit_code(), waited.signal(), warden_failed);
+        return finish_vm(
+            sock,
+            job,
+            waited.exit_code(),
+            waited.signal(),
+            warden_failed,
+        );
     }
     let mut status_buf = Vec::new();
     loop {
@@ -1098,16 +1104,16 @@ fn finish(sock: i32, job: &mut Live) -> Result<(), String> {
     let (cpu_user_us, cpu_sys_us) = job.box_.job.cpu_usage().unwrap_or((0, 0));
     let produced = job.stdout_bytes.saturating_add(job.stderr_bytes);
     let capped = job.output_cap > 0 && produced >= job.output_cap;
-    let (reason, exit_code) = termination(
-        failure.is_some(),
-        job.wall_hit,
-        job.cpu_hit,
-        job.cancel.is_some(),
-        oom_kills > 0,
-        capped,
+    let (reason, exit_code) = termination(TerminationCauses {
+        setup_failed: failure.is_some(),
+        wall: job.wall_hit,
+        cpu: job.cpu_hit,
+        cancel: job.cancel.is_some(),
+        oom: oom_kills > 0,
+        output_capped: capped,
         warden_failed,
-        waited.exit_code(),
-    );
+        exit: waited.exit_code(),
+    });
     let result = ResultV1 {
         job_id: job.id.parse().map_err(|_| "job id".to_string())?,
         reason,
@@ -1189,7 +1195,11 @@ fn finish_vm(
         (TerminationReason::SandboxDied, Some("vmm_oom".into()), None)
     } else if vmm_signal == Some(SIGSYS) {
         // The VMM itself was killed by its own seccomp filter (design §3.6).
-        (TerminationReason::SandboxDied, Some("vmm_seccomp".into()), None)
+        (
+            TerminationReason::SandboxDied,
+            Some("vmm_seccomp".into()),
+            None,
+        )
     } else if guest_oom {
         (TerminationReason::Oom, None, None)
     } else if capped {
@@ -1257,7 +1267,9 @@ fn setup_failure(report: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn termination(
+/// The cause flags for a namespace-backend job, resolved into a single
+/// termination reason in priority order (design §3.6).
+struct TerminationCauses {
     setup_failed: bool,
     wall: bool,
     cpu: bool,
@@ -1266,22 +1278,24 @@ fn termination(
     output_capped: bool,
     warden_failed: bool,
     exit: Option<i32>,
-) -> (TerminationReason, Option<i32>) {
-    if setup_failed {
-        (TerminationReason::SetupFailed, exit)
-    } else if wall {
+}
+
+fn termination(causes: TerminationCauses) -> (TerminationReason, Option<i32>) {
+    if causes.setup_failed {
+        (TerminationReason::SetupFailed, causes.exit)
+    } else if causes.wall {
         (TerminationReason::WallTimeout, None)
-    } else if cpu {
+    } else if causes.cpu {
         (TerminationReason::CpuBudget, None)
-    } else if cancel && exit.is_none() {
+    } else if causes.cancel && causes.exit.is_none() {
         (TerminationReason::Cancelled, None)
-    } else if warden_failed {
+    } else if causes.warden_failed {
         (TerminationReason::SandboxDied, None)
-    } else if oom {
+    } else if causes.oom {
         (TerminationReason::Oom, None)
-    } else if output_capped {
+    } else if causes.output_capped {
         (TerminationReason::OutputLimit, None)
-    } else if let Some(code) = exit {
+    } else if let Some(code) = causes.exit {
         (TerminationReason::Exited, Some(code))
     } else {
         // The supervisor did not ask for this signal. Init or the workload died.
@@ -1705,35 +1719,80 @@ mod tests {
 
     #[test]
     fn wall_timeout_outranks_a_signal() {
-        let (reason, code) = termination(false, true, false, true, false, false, false, None);
+        let (reason, code) = termination(TerminationCauses {
+            setup_failed: false,
+            wall: true,
+            cpu: false,
+            cancel: true,
+            oom: false,
+            output_capped: false,
+            warden_failed: false,
+            exit: None,
+        });
         assert_eq!(reason, TerminationReason::WallTimeout);
         assert_eq!(code, None);
     }
 
     #[test]
     fn a_signal_without_a_supervisor_kill_is_sandbox_died() {
-        let (reason, code) = termination(false, false, false, false, false, false, false, None);
+        let (reason, code) = termination(TerminationCauses {
+            setup_failed: false,
+            wall: false,
+            cpu: false,
+            cancel: false,
+            oom: false,
+            output_capped: false,
+            warden_failed: false,
+            exit: None,
+        });
         assert_eq!(reason, TerminationReason::SandboxDied);
         assert_eq!(code, None);
     }
 
     #[test]
     fn cpu_budget_outranks_a_signal() {
-        let (reason, code) = termination(false, false, true, false, false, false, false, None);
+        let (reason, code) = termination(TerminationCauses {
+            setup_failed: false,
+            wall: false,
+            cpu: true,
+            cancel: false,
+            oom: false,
+            output_capped: false,
+            warden_failed: false,
+            exit: None,
+        });
         assert_eq!(reason, TerminationReason::CpuBudget);
         assert_eq!(code, None);
     }
 
     #[test]
     fn a_warden_failure_is_sandbox_died() {
-        let (reason, code) = termination(false, false, false, false, false, false, true, Some(0));
+        let (reason, code) = termination(TerminationCauses {
+            setup_failed: false,
+            wall: false,
+            cpu: false,
+            cancel: false,
+            oom: false,
+            output_capped: false,
+            warden_failed: true,
+            exit: Some(0),
+        });
         assert_eq!(reason, TerminationReason::SandboxDied);
         assert_eq!(code, None);
     }
 
     #[test]
     fn oom_outranks_a_normal_exit_code() {
-        let (reason, _) = termination(false, false, false, false, true, false, false, Some(0));
+        let (reason, _) = termination(TerminationCauses {
+            setup_failed: false,
+            wall: false,
+            cpu: false,
+            cancel: false,
+            oom: true,
+            output_capped: false,
+            warden_failed: false,
+            exit: Some(0),
+        });
         assert_eq!(reason, TerminationReason::Oom);
     }
 
@@ -1742,7 +1801,16 @@ mod tests {
         let report = "/\n/tmp\nERR chown: Operation not permitted (os error 1)\n";
         let failure = setup_failure(report);
         assert!(failure.is_some());
-        let (reason, code) = termination(failure.is_some(), false, false, false, false, false, false, Some(99));
+        let (reason, code) = termination(TerminationCauses {
+            setup_failed: failure.is_some(),
+            wall: false,
+            cpu: false,
+            cancel: false,
+            oom: false,
+            output_capped: false,
+            warden_failed: false,
+            exit: Some(99),
+        });
         assert_eq!(reason, TerminationReason::SetupFailed);
         assert_eq!(code, Some(99));
     }
@@ -1793,7 +1861,16 @@ mod tests {
 
     #[test]
     fn a_clean_exit_stays_exited() {
-        let (reason, code) = termination(false, false, false, false, false, false, false, Some(0));
+        let (reason, code) = termination(TerminationCauses {
+            setup_failed: false,
+            wall: false,
+            cpu: false,
+            cancel: false,
+            oom: false,
+            output_capped: false,
+            warden_failed: false,
+            exit: Some(0),
+        });
         assert_eq!(reason, TerminationReason::Exited);
         assert_eq!(code, Some(0));
     }

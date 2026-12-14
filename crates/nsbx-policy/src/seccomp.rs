@@ -330,8 +330,7 @@ fn check_rule(profile: &str, r: &AllowRule) -> Result<(), SeccompError> {
             true
         } else if profile == "vmm" {
             (*want == Constraint::IoctlSafeSet && r.constraint == Some(Constraint::IoctlKvm))
-                || (*want == Constraint::PrctlSafeSet
-                    && r.constraint == Some(Constraint::PrctlVmm))
+                || (*want == Constraint::PrctlSafeSet && r.constraint == Some(Constraint::PrctlVmm))
         } else {
             false
         };
