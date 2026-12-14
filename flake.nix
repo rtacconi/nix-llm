@@ -577,7 +577,8 @@
               microvm.succeed(
                   "systemd-run --unit=nsbx-vm -p Delegate=yes -p KillMode=control-group "
                   "-p User=nsbx -p Group=nsbx "
-                  "-p RuntimeDirectory=nsbx-vm/vm -p RuntimeDirectoryMode=0700 --collect "
+                  "-p RuntimeDirectory=nsbx-vm -p RuntimeDirectory=nsbx-vm/vm "
+                  "-p RuntimeDirectoryMode=0700 --collect "
                   "-- env PATH=/run/current-system/sw/bin NSBX_DELEGATED=1 nsbx-supervisor "
                   "--socket /run/nsbx-vm/sock --idmap /run/nsbx-idmap.sock "
                   "--policy /etc/nsbx/profiles --seccomp /etc/nsbx/seccomp "
@@ -605,12 +606,12 @@
                   "python3 -c 'import time; time.sleep(60)' >/tmp/nsbx-vm.out 2>&1 &"
               )
               microvm.succeed(
-                  "for i in $(seq 1 100); do pgrep -x nsbx-stage2 && exit 0; sleep 0.2; done; exit 1"
+                  "for i in $(seq 1 100); do pgrep -x firecracker && exit 0; sleep 0.2; done; exit 1"
               )
               microvm.succeed("systemctl stop nsbx-vm.service")
               # After the supervisor is killed, the vm-dir and cgroup are gone.
               microvm.fail("pgrep -x nsbx-supervisor")
-              microvm.fail("pgrep -x nsbx-stage2")
+              microvm.fail("pgrep -x firecracker")
               microvm.fail("pgrep -x nsbx-warden")
               microvm.shutdown()
             '';
