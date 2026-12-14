@@ -205,6 +205,60 @@ class WardenVmTests(unittest.TestCase):
                 finally:
                     _cleanup(proc, fds)
 
+    def test_warden_vm_rejects_exit_before_setup_duplicate_setup_and_combined_record(self) -> None:
+        """Design TB4 (§2.9), §3.8 & Test 38: the warden must enforce the status protocol
+        state machine — reject an exit record before setup, reject a duplicate setup record,
+        and reject a combined setup+exit record."""
+        cases = [
+            (
+                "exit-before-setup",
+                b'{"exit":0,"oom":false,"memory_peak_bytes":100,"artifacts":[]}\n',
+                b'"exit":0',
+            ),
+            (
+                "duplicate-setup",
+                b'{"setup":true}\n{"setup":true}\n',
+                b'{"setup":true}\n{"setup":true}',
+            ),
+            (
+                "combined-setup-and-exit",
+                b'{"setup":true,"exit":0,"oom":false,"memory_peak_bytes":100,"artifacts":[]}\n',
+                b'"exit":0',
+            ),
+        ]
+
+        for label, status_payload, forbidden_bytes in cases:
+            with self.subTest(case=label):
+                proc, fds = _spawn_warden_vm(self.bin_dir, cap=1024)
+                try:
+                    os.close(fds.pop("out_in_w"))
+                    os.close(fds.pop("err_in_w"))
+                    os.write(fds["st_in_w"], status_payload)
+                    os.close(fds.pop("st_in_w"))
+
+                    rc = proc.wait(timeout=5)
+                    forwarded = bytearray()
+                    while True:
+                        chunk = os.read(fds["st_out_r"], 4096)
+                        if not chunk:
+                            break
+                        forwarded.extend(chunk)
+                    err = _cleanup(proc, fds)
+
+                    self.assertNotIn(
+                        forbidden_bytes,
+                        bytes(forwarded),
+                        f"nsbx-warden --vm forwarded invalid {label} record to supervisor: {bytes(forwarded)!r}",
+                    )
+                    self.assertNotEqual(rc, 0, f"warden exited 0 on {label}")
+                    self.assertNotEqual(
+                        rc,
+                        101,
+                        f"warden panicked (rc=101) on {label}:\n{err.decode(errors='replace')}",
+                    )
+                finally:
+                    _cleanup(proc, fds)
+
 
 if __name__ == "__main__":
     unittest.main()

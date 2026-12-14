@@ -68,6 +68,18 @@ class VmmJailAndGuestTests(unittest.TestCase):
               result["root_writable"] = False
               result["root_errno"] = e.errno
 
+          # 4. Check if KVM_GET_API_VERSION ioctl succeeds on /dev/kvm under Landlock!
+          # On Linux 6.10+ (Landlock ABI >= 5), AccessFs::IoctlDev is required on /dev/kvm.
+          import fcntl
+          try:
+              kvm_fd = os.open("/dev/kvm", os.O_RDWR)
+              try:
+                  result["kvm_api_version"] = fcntl.ioctl(kvm_fd, 0xAE00, 0)
+              finally:
+                  os.close(kvm_fd)
+          except OSError as e:
+              result["kvm_ioctl_errno"] = e.errno
+
           with open("/vm/probe-result.json", "w") as f:
               json.dump(result, f)
         ''
@@ -192,6 +204,11 @@ class VmmJailAndGuestTests(unittest.TestCase):
             self.assertFalse(
                 res["root_writable"],
                 "VMM jail left root filesystem '/' writable instead of remounting read-only!",
+            )
+            self.assertEqual(
+                res.get("kvm_api_version"),
+                12,
+                f"VMM jail blocked ioctl(/dev/kvm, KVM_GET_API_VERSION) (missing Landlock AccessFs::IoctlDev on ABI>=5?): {res}",
             )
         finally:
             shutil.rmtree(tmp, ignore_errors=True)

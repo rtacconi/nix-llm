@@ -296,6 +296,125 @@ asyncio.run(main())
             "nix/module.nix completely ignores services.nsbx.microvm.vcpusMax!",
         )
 
+    def test_nixos_module_supervisor_unit_is_valid_systemd(self) -> None:
+        """Design §2.8: the generated nsbx-supervisor.service unit must have a single
+        valid ExecStart= command (not 6 separate ExecStart= lines from a Nix list),
+        derive RuntimeDirectory= from services.nsbx.microvm.vmDir, and set Delegate=yes."""
+        expr = f"""
+        let
+          flake = builtins.getFlake "{REPO_ROOT}";
+          nixpkgs = flake.inputs.nixpkgs;
+          eval = nixpkgs.lib.nixosSystem {{
+            system = "x86_64-linux";
+            modules = [
+              {REPO_ROOT}/nix/module.nix
+              ({{ pkgs, ... }}: {{
+                services.nsbx = {{
+                  enable = true;
+                  package = pkgs.hello;
+                  microvm = {{
+                    enable = true;
+                    vmDir = "/run/nsbx/custom-vm-dir";
+                    vcpusMax = 4;
+                  }};
+                }};
+                boot.loader.grub.device = "nodev";
+                fileSystems."/" = {{ device = "nodev"; fsType = "ext4"; }};
+                system.stateVersion = "25.05";
+              }})
+            ];
+          }};
+        in eval.config.systemd.units."nsbx-supervisor.service".text
+        """
+        res = subprocess.run(
+            ["nix", "eval", "--impure", "--raw", "--expr", expr],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, f"nix eval failed:\n{res.stderr}")
+        unit_text = res.stdout
+        exec_lines = [line for line in unit_text.splitlines() if line.startswith("ExecStart=")]
+        self.assertEqual(
+            len(exec_lines),
+            1,
+            f"nsbx-supervisor.service has {len(exec_lines)} ExecStart= lines (invalid systemd unit from Nix list):\n{unit_text}",
+        )
+        self.assertIn("--microvm", exec_lines[0])
+        self.assertIn("--vm-dir /run/nsbx/custom-vm-dir", exec_lines[0])
+        self.assertIn("--vcpus-max 4", exec_lines[0])
+        self.assertIn(
+            "RuntimeDirectory=nsbx/custom-vm-dir",
+            unit_text,
+            f"RuntimeDirectory does not match configured vmDir=/run/nsbx/custom-vm-dir:\n{unit_text}",
+        )
+        self.assertIn(
+            "Delegate=yes",
+            unit_text,
+            f"nsbx-supervisor.service is missing Delegate=yes required for cgroup delegation:\n{unit_text}",
+        )
+
+    def test_orchestrator_disconnected_supervisor_returns_503_for_microvm(self) -> None:
+        """Design §2.7: when the supervisor is disconnected, submitting to a microVM
+        profile must return 503 supervisor_unavailable (retryable), NOT 422 unsupported_feature."""
+        py_script = f"""
+import asyncio, json, shutil, sys, tempfile
+sys.path.insert(0, {str(REPO_ROOT / 'python')!r})
+import httpx
+from nsbx_policy import Policy
+from nsbx_orchestrator.app import create_app
+from nsbx_orchestrator.auth import Principal, TokenAuth
+from nsbx_orchestrator.jobs import JobManager
+from nsbx_orchestrator.supervisor import SupervisorClient
+from tests.fake_supervisor import FakeSupervisor
+
+async def main():
+    d = tempfile.mkdtemp(prefix="nsbx-adv-disc-", dir="/tmp")
+    try:
+        sock = f"{{d}}/s.sock"
+        sup = FakeSupervisor(["python-compute", "python-compute-vm"])
+        await sup.start(sock)
+        client = SupervisorClient(sock)
+        jobs = JobManager(client)
+        await jobs.start()
+        await sup.drop_connections()
+        await asyncio.sleep(0.05)
+        auth = TokenAuth({{
+            TokenAuth.digest("tok"): Principal("agent-a", frozenset({{"python-compute", "python-compute-vm"}})),
+        }})
+        policy = Policy.from_dir({str(REPO_ROOT / 'policy' / 'profiles')!r})
+        transport = httpx.ASGITransport(app=create_app(jobs, auth, policy))
+        async with httpx.AsyncClient(transport=transport, base_url="http://t") as http:
+            r = await http.post(
+                "/v1/jobs",
+                json={{"profile": "python-compute-vm", "argv": ["python3", "-c", "print(1)"]}},
+                headers={{"Authorization": "Bearer tok"}},
+            )
+            print(json.dumps({{"status": r.status_code, "body": r.json()}}))
+        await client.close()
+        await sup.stop()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+asyncio.run(main())
+"""
+        res = subprocess.run(
+            ["nix", "develop", "--command", "python3", "-c", py_script],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, f"orchestrator probe failed:\n{res.stdout}\n{res.stderr}")
+        out = json.loads(res.stdout.strip().splitlines()[-1])
+        self.assertEqual(
+            out["status"],
+            503,
+            f"expected 503 supervisor_unavailable when disconnected, got: {out}",
+        )
+        self.assertEqual(out["body"]["error"]["code"], "supervisor_unavailable")
+
     def test_ci_workflow_flake_targets_and_commands_are_valid(self) -> None:
         """Design §4 & §5: every flake output built by .github/workflows/*.yml must exist,
         microvm.yml must actually create result/log.html before uploading it, nightly.yml's

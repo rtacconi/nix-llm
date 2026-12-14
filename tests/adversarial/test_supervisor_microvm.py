@@ -441,6 +441,74 @@ class SupervisorMicrovmTests(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_supervisor_enforces_cpu_budget_limit(self) -> None:
+        """Design §3.6 & Test 29: a busy loop exceeding limits.cpu_ms must terminate
+        with reason='cpu_budget' before wall_ms expires, not run until wall_timeout."""
+        tmp = Path(tempfile.mkdtemp(prefix="nsbx-adv-cpu-", dir="/tmp"))
+        try:
+            etc = make_minimal_etc(tmp)
+            principals = tmp / "principals.json"
+            principals.write_text(
+                json.dumps([{"id": "agent-a", "profiles": ["python-compute"]}])
+            )
+            sock_path = tmp / "s.sock"
+            log_path = tmp / "sup.log"
+            proc = start_supervisor(
+                self.bin_dir,
+                [
+                    "--policy",
+                    str(REPO_ROOT / "policy" / "profiles"),
+                    "--seccomp",
+                    str(REPO_ROOT / "policy" / "seccomp"),
+                    "--principals",
+                    str(principals),
+                    "--etc",
+                    str(etc),
+                    "--runtime",
+                    f"python-compute={python_runtime_dir()}",
+                ],
+                sock_path,
+                log_path,
+            )
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.connect(str(sock_path))
+                    s.sendall(encode_json_frame(FT_HELLO, {"proto": [1], "client": "adv"}))
+                    ftype, _ = recv_frame(s)
+                    self.assertEqual(ftype, FT_HELLO_ACK)
+
+                    req = {
+                        "profile": "python-compute",
+                        "argv": ["python3", "-c", "while True: pass"],
+                        "limits": {"cpu_ms": 200, "wall_ms": 4000},
+                    }
+                    req_hash = hashlib.sha256(json.dumps(req, sort_keys=True).encode()).hexdigest()
+                    s.sendall(
+                        encode_json_frame(
+                            FT_SUBMIT,
+                            {
+                                "job_id": str(uuid.uuid4()),
+                                "request_hash": req_hash,
+                                "principal": "agent-a",
+                                "request": req,
+                            },
+                        )
+                    )
+                    exited = None
+                    while exited is None:
+                        ftype, payload = recv_frame(s, timeout=10.0)
+                        if ftype == FT_EXITED:
+                            exited = json.loads(payload)
+                    self.assertEqual(
+                        exited["reason"],
+                        "cpu_budget",
+                        f"expected cpu_budget for busy loop exceeding cpu_ms=200 (wall_ms=4000), got: {exited}",
+                    )
+            finally:
+                stop_supervisor(proc, sock_path)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()
