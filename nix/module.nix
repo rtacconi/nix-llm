@@ -103,7 +103,9 @@ in
         after = [ "nsbx-idmap.socket" ];
         requires = [ "nsbx-idmap.socket" ];
         serviceConfig = {
-          ExecStart = [
+          # A single command string, not a list (a list would emit one
+          # ExecStart= line per element, which systemd rejects) (design §2.8).
+          ExecStart = lib.escapeShellArgs [
             "${cfg.package}/bin/nsbx-supervisor"
             "--microvm"
             "--vm-dir"
@@ -112,10 +114,14 @@ in
             (toString cfg.microvm.vcpusMax)
           ];
           # systemd creates and, on stop, removes the per-job vm-dir (design §2.8).
-          RuntimeDirectory = "nsbx/vm";
+          # RuntimeDirectory= is relative to /run, so strip that prefix.
+          RuntimeDirectory = lib.removePrefix "/run/" (toString cfg.microvm.vmDir);
           RuntimeDirectoryMode = "0700";
           User = "nsbx";
           Group = "nsbx";
+          # Delegate the job cgroup subtree so nsbx-cgroup can create its own
+          # cgroups under the unit (design §2.8).
+          Delegate = true;
           KillMode = "control-group";
           NoNewPrivileges = true;
         };
