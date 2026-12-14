@@ -126,6 +126,12 @@ impl Wait {
     pub fn exit_code(&self) -> Option<i32> {
         self.status.exit_status()
     }
+
+    /// The number of the signal that terminated the process, if it was killed
+    /// by a signal (e.g. SIGSYS from a seccomp filter).
+    pub fn signal(&self) -> Option<i32> {
+        self.status.terminating_signal()
+    }
 }
 
 /// One classic BPF instruction. Layout matches `sock_filter`.

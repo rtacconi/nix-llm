@@ -504,6 +504,16 @@ fn start_job(fd: i32, submit: &Submit, host: &Host<'_>) -> Result<Live, String> 
             .get(profile_name)
             .ok_or_else(|| format!("no --runtime for {profile_name}"))?;
         let tied = tie_runtime(given, profile_name, profile, seccomp, etc)?;
+        // Re-verify the VMM seccomp hash at claim time, not just at startup
+        // (design §2.3: each hash is recomputed when the job is claimed).
+        if let Some(vm_policy) = &tied.vm {
+            let vmm_sha = nsbx_policy::bpf::vmm_sha256(&vm_host.vmm_seccomp);
+            if vm_policy.vmm_seccomp_sha256 != vmm_sha {
+                return Err(format!(
+                    "microvm profile {profile_name}: vmm seccomp hash changed since startup"
+                ));
+            }
+        }
         return start_microvm_job(
             fd,
             submit,
@@ -1065,7 +1075,7 @@ fn finish(sock: i32, job: &mut Live) -> Result<(), String> {
     let warden_wait = nsbx_sys::wait_pidfd(job.warden.as_raw_fd());
     let warden_failed = !matches!(&warden_wait, Ok(w) if w.exited() && w.exit_code() == Some(0));
     if job.vm {
-        return finish_vm(sock, job, waited.exit_code(), warden_failed);
+        return finish_vm(sock, job, waited.exit_code(), waited.signal(), warden_failed);
     }
     let mut status_buf = Vec::new();
     loop {
@@ -1131,7 +1141,13 @@ fn finish(sock: i32, job: &mut Live) -> Result<(), String> {
     Ok(())
 }
 
-fn finish_vm(sock: i32, job: &mut Live, _vmm_exit: Option<i32>, warden_failed: bool) -> Result<(), String> {
+fn finish_vm(
+    sock: i32,
+    job: &mut Live,
+    _vmm_exit: Option<i32>,
+    vmm_signal: Option<i32>,
+    warden_failed: bool,
+) -> Result<(), String> {
     // Drain any status record that raced the VMM exit.
     let _ = process_vm_status(sock, job);
     let mut exit_code = None;
@@ -1171,6 +1187,9 @@ fn finish_vm(sock: i32, job: &mut Live, _vmm_exit: Option<i32>, warden_failed: b
         (TerminationReason::Cancelled, None, None)
     } else if host_oom {
         (TerminationReason::SandboxDied, Some("vmm_oom".into()), None)
+    } else if vmm_signal == Some(SIGSYS) {
+        // The VMM itself was killed by its own seccomp filter (design §3.6).
+        (TerminationReason::SandboxDied, Some("vmm_seccomp".into()), None)
     } else if guest_oom {
         (TerminationReason::Oom, None, None)
     } else if capped {

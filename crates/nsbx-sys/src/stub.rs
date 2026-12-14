@@ -291,6 +291,9 @@ impl Wait {
     pub fn exit_code(&self) -> Option<i32> {
         None
     }
+    pub fn signal(&self) -> Option<i32> {
+        None
+    }
 }
 
 pub fn wait_pidfd(_pidfd: RawFd) -> Result<Wait, Error> {
