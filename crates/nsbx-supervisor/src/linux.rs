@@ -261,6 +261,17 @@ fn release(job: Live) {
     // mid-run, supervisor stop) the stage-2/VMM and warden children are still
     // unreaped, so reap them here to avoid leaking zombies (design §3.7 step 2).
     if !job.finished {
+        // `nsbx-warden` does not run inside `job.box_.job`, so the cgroup kill
+        // above does not reach it. It may be blocked in a blocking
+        // `write(STDOUT_OUT/STDERR_OUT/STATUS_OUT)` to a pipe whose read ends we
+        // still hold open. SIGKILL always terminates it (a blocked pipe write is
+        // interruptible), and closing the read ends is defence in depth, so
+        // teardown can never deadlock on a full pipe or a wedged warden
+        // (design §3.7, Tests 19 & 32).
+        let _ = nsbx_sys::pidfd_send_signal(job.warden.as_fd(), libc::SIGKILL);
+        drop(job.box_.stdout);
+        drop(job.box_.stderr);
+        drop(job.box_.status);
         let _ = nsbx_sys::wait_pidfd(job.box_.pidfd.as_raw_fd());
         let _ = nsbx_sys::wait_pidfd(job.warden.as_raw_fd());
     }

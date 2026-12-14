@@ -336,6 +336,7 @@ dependencies = [
 name = "nsbx-supervisor"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "nsbx-cgroup",
  "nsbx-core",
  "nsbx-policy",
