@@ -78,6 +78,7 @@ mod linux {
         let mut out_open = true;
         let mut err_open = true;
         let mut status_open = true;
+        let mut setup_seen = false;
         let mut exited = false;
         let mut buf: Vec<u8> = Vec::new();
         while out_open || err_open || status_open {
@@ -102,20 +103,27 @@ mod linux {
                 }
             }
             if status_open && nsbx_sys::poll_in(STATUS_IN, 0).map_err(|e| e.to_string())? {
-                status_open = forward_lines(STATUS_IN, STATUS_OUT, &mut buf, &mut exited)?;
+                status_open =
+                    forward_lines(STATUS_IN, STATUS_OUT, &mut buf, &mut setup_seen, &mut exited)?;
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         Ok(())
     }
 
-    fn forward_lines(from: i32, to: i32, buf: &mut Vec<u8>, exited: &mut bool) -> Result<bool, String> {
+    fn forward_lines(
+        from: i32,
+        to: i32,
+        buf: &mut Vec<u8>,
+        setup_seen: &mut bool,
+        exited: &mut bool,
+    ) -> Result<bool, String> {
         let mut chunk = [0u8; 4096];
         match nsbx_sys::read_fd(from, &mut chunk) {
             Ok(0) => {
                 // EOF: flush any trailing bytes as a final line.
                 if !buf.is_empty() {
-                    flush_line(to, buf, exited)?;
+                    flush_line(to, buf, setup_seen, exited)?;
                 }
                 return Ok(false);
             }
@@ -135,14 +143,21 @@ mod linux {
         }
         while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = buf.drain(..=pos).collect();
-            flush_line(to, &line, exited)?;
+            flush_line(to, &line, setup_seen, exited)?;
         }
         Ok(true)
     }
 
     /// Validate one newline-terminated status line and, when valid, forward it.
-    /// TB4 (design §2.9): only the warden parses untrusted guest bytes.
-    fn flush_line(to: i32, line: &[u8], exited: &mut bool) -> Result<(), String> {
+    /// TB4 (design §2.9): only the warden parses untrusted guest bytes. The
+    /// status protocol is a strict state machine (design §3.8, Test 38): one
+    /// setup record first, then exactly one exit record, nothing after it.
+    fn flush_line(
+        to: i32,
+        line: &[u8],
+        setup_seen: &mut bool,
+        exited: &mut bool,
+    ) -> Result<(), String> {
         let text = std::str::from_utf8(line)
             .map_err(|_| "status record is not utf-8".to_string())?
             .trim();
@@ -150,6 +165,9 @@ mod linux {
             .map_err(|_| "malformed status record".to_string())?;
         let is_setup = value.get("setup").is_some();
         let is_exit = value.get("exit").is_some() || value.get("signal").is_some();
+        if is_setup && is_exit {
+            return Err("status record cannot be both setup and exit".into());
+        }
         if !is_setup && !is_exit {
             return Err("status record is neither setup nor exit".into());
         }
@@ -157,7 +175,15 @@ mod linux {
             return Err("status record after exit".into());
         }
         if is_exit {
+            if !*setup_seen {
+                return Err("exit record before setup".into());
+            }
             *exited = true;
+        } else {
+            if *setup_seen {
+                return Err("duplicate setup record".into());
+            }
+            *setup_seen = true;
         }
         write_all(to, line)
     }
