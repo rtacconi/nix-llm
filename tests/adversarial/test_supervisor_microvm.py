@@ -633,6 +633,29 @@ class SupervisorMicrovmTests(unittest.TestCase):
                     self.assertEqual(exited["reason"], "setup_failed", f"exited={exited}")
                     self.assertEqual(exited["stage"], "boot", f"exited={exited}")
                     self.assertEqual(list(vm_dir.iterdir()), [], "vm-dir had leftover job dirs")
+                    # Design §3.3 steps 4 & 7 undo: `cgroup.kill, reap`. Verify no zombie child
+                    # was left unreaped under nsbx-supervisor after boot timeout.
+                    sup_pid = int(sock_path.with_suffix(".pid").read_text().strip())
+                    zombies = []
+                    for entry in Path("/proc").iterdir():
+                        if not entry.name.isdigit():
+                            continue
+                        try:
+                            stat = (entry / "stat").read_text()
+                            rparen = stat.rfind(")")
+                            comm = stat[stat.find("(") + 1 : rparen]
+                            fields = stat[rparen + 2 :].split()
+                            state, ppid = fields[0], int(fields[1])
+                            if ppid == sup_pid and state == "Z":
+                                zombies.append((int(entry.name), comm))
+                        except OSError:
+                            continue
+                    self.assertEqual(
+                        zombies,
+                        [],
+                        f"nsbx-supervisor (pid {sup_pid}) leaked unreaped zombie VMM child after boot timeout "
+                        f"(missing wait_pidfd on running.pidfd): {zombies}",
+                    )
             finally:
                 stop_supervisor(proc, sock_path)
         finally:

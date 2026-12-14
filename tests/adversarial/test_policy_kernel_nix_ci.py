@@ -354,6 +354,13 @@ asyncio.run(main())
             unit_text,
             f"nsbx-supervisor.service is missing Delegate=yes required for cgroup delegation:\n{unit_text}",
         )
+        self.assertIn(
+            "NSBX_DELEGATED=1",
+            unit_text,
+            "nsbx-supervisor.service sets Delegate=yes and User=nsbx (a system user with no user systemd bus) "
+            "without setting NSBX_DELEGATED=1, so ensure_delegated() immediately crashes trying to run "
+            f"`systemd-run --user --scope`:\n{unit_text}",
+        )
 
     def test_orchestrator_disconnected_supervisor_returns_503_for_microvm(self) -> None:
         """Design §2.7: when the supervisor is disconnected, submitting to a microVM
@@ -480,17 +487,49 @@ asyncio.run(main())
 
     def test_microvm_nixos_check_boots_a_microvm_job(self) -> None:
         """Design §4 (tests 13-37): checks.x86_64-linux.microvm must actually start
-        nsbx-supervisor with --microvm and run real microVM jobs, not merely invoke
-        `--check --microvm` with a non-store path."""
+        nsbx-supervisor with --microvm and run real microVM jobs, with a valid
+        User=nsbx RuntimeDirectory for its socket and checking the real `firecracker`
+        host VMM process (not `nsbx-stage2`, which execs firecracker)."""
         flake_text = (REPO_ROOT / "flake.nix").read_text()
         idx = flake_text.find('name = "nsbx-microvm";')
         self.assertNotEqual(idx, -1, "nsbx-microvm check not found in flake.nix")
-        section = flake_text[idx : idx + 2500]
+        section = flake_text[idx : idx + 3500]
         self.assertIn(
             "nsbx-run",
             section,
             "checks.x86_64-linux.microvm never submits a single microVM job (tests 13-37 are absent)!",
         )
+        with self.subTest("runtime-dir-owns-socket-parent"):
+            # systemd.exec(5): RuntimeDirectory=nsbx-vm/vm only chowns the innermost
+            # directory (/run/nsbx-vm/vm) to User=nsbx; /run/nsbx-vm stays root:root 0755,
+            # so `--socket /run/nsbx-vm/sock` fails with EACCES unless nsbx-vm itself is
+            # also declared as a RuntimeDirectory (or socket lives in an nsbx-owned dir).
+            if "--socket /run/nsbx-vm/sock" in section and "User=nsbx" in section:
+                has_parent_rt = (
+                    "RuntimeDirectory=nsbx-vm " in section
+                    or "RuntimeDirectory=nsbx-vm\"" in section
+                    or "RuntimeDirectory=nsbx-vm'" in section
+                )
+                self.assertTrue(
+                    has_parent_rt,
+                    "checks.x86_64-linux.microvm passes `-p RuntimeDirectory=nsbx-vm/vm` with "
+                    "`User=nsbx` and `--socket /run/nsbx-vm/sock`: per systemd.exec(5), only the "
+                    "innermost dir is chowned to nsbx, so binding /run/nsbx-vm/sock fails with EACCES!",
+                )
+        with self.subTest("vmm-process-is-firecracker-not-stage2"):
+            # In microVM mode, `nsbx-stage2 vmm` calls execve("firecracker", ...), so while
+            # a microVM job is running there is no host `nsbx-stage2` process — only `firecracker`.
+            self.assertNotIn(
+                "pgrep -x nsbx-stage2 && exit 0",
+                section,
+                "checks.x86_64-linux.microvm polls `pgrep -x nsbx-stage2` while a microVM job runs, "
+                "but `nsbx-stage2 vmm` execs `firecracker` so `pgrep -x nsbx-stage2` times out and fails!",
+            )
+            self.assertIn(
+                "firecracker",
+                section[section.find("pgrep") :] if "pgrep" in section else "",
+                "checks.x86_64-linux.microvm never checks that the `firecracker` process started and exited!",
+            )
 
     def test_rust_fmt_and_clippy_pass(self) -> None:
         """Design §5 (.github/workflows/ci.yml): `cargo fmt --all -- --check` and
