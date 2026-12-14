@@ -15,28 +15,28 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-MAGIC = b"NSBX"
-PROTO_VERSION = 1
 
 # nsbx/1 frame types (crates/nsbx-proto/src/frame.rs)
+# Wire format: len: u32 BE (type byte + payload) | type: u8 | payload
 FT_HELLO = 0x01
 FT_HELLO_ACK = 0x02
-FT_SUBMIT = 0x03
-FT_ACCEPTED = 0x04
-FT_REJECTED = 0x05
-FT_STARTED = 0x06
-FT_OUTPUT = 0x07
-FT_CREDIT = 0x08
-FT_CANCEL = 0x09
-FT_EXITED = 0x0A
-FT_POLICY_EVENT = 0x0B
-FT_ERROR = 0x0C
-FT_PING = 0x0D
-FT_PONG = 0x0E
+FT_SUBMIT = 0x10
+FT_ACCEPTED = 0x11
+FT_REJECTED = 0x12
+FT_STARTED = 0x13
+FT_OUTPUT = 0x20
+FT_CREDIT = 0x21
+FT_CANCEL = 0x30
+FT_EXITED = 0x31
+FT_ARTIFACT = 0x32
+FT_POLICY_EVENT = 0x33
+FT_PING = 0x40
+FT_PONG = 0x41
+FT_ERROR = 0x7F
 
 
 def encode_frame(ftype: int, payload: bytes) -> bytes:
-    header = struct.pack(">4sHBB I", MAGIC, PROTO_VERSION, ftype, 0, len(payload))
+    header = struct.pack(">IB", len(payload) + 1, ftype)
     return header + payload
 
 
@@ -56,12 +56,11 @@ def recv_exact(sock: socket.socket, n: int) -> bytes:
 
 def recv_frame(sock: socket.socket, timeout: float = 15.0) -> tuple[int, bytes]:
     sock.settimeout(timeout)
-    header = recv_exact(sock, 12)
-    magic, version, ftype, _flags, length = struct.unpack(">4sHBBI", header)
-    if magic != MAGIC or version != PROTO_VERSION:
-        raise ValueError(f"bad nsbx/1 header: magic={magic!r} version={version}")
-    payload = recv_exact(sock, length)
-    return ftype, payload
+    length = struct.unpack(">I", recv_exact(sock, 4))[0]
+    if length < 1 or length > 65_536:
+        raise ValueError(f"bad nsbx/1 frame length: {length}")
+    body = recv_exact(sock, length)
+    return body[0], body[1:]
 
 
 @functools.lru_cache(maxsize=1)
@@ -200,6 +199,9 @@ def boot_direct_firecracker_guest(
     collect_prefixes: list[str] | None = None,
     send_term_after: float | None = None,
     timeout: float = 15.0,
+    image_override: Path | None = None,
+    env_override: str | None = None,
+    closure_override: list[str] | None = None,
 ) -> dict[str, Any]:
     """Boot the real Firecracker VMM directly with the co-built kernel and erofs guest image.
 
@@ -208,9 +210,13 @@ def boot_direct_firecracker_guest(
     vm_runtime = nix_build_out(".#python-compute-vm")
     policy = json.loads((vm_runtime / "policy.json").read_text())
     vm = policy["vm"]
-    closure = (vm_runtime / "store-paths").read_text().splitlines()
-    closure = [p for p in closure if p]
-    env_path = str((vm_runtime / "env").resolve())
+    if closure_override is not None:
+        closure = closure_override
+    else:
+        closure = (vm_runtime / "store-paths").read_text().splitlines()
+        closure = [p for p in closure if p]
+    env_path = env_override if env_override is not None else str((vm_runtime / "env").resolve())
+    image_path = str(image_override.resolve()) if image_override is not None else vm["image"]
     collect = collect_prefixes or []
 
     # Render the exact spec format supervisor sends to guest stage 2
@@ -273,7 +279,7 @@ def boot_direct_firecracker_guest(
             "drives": [
                 {
                     "drive_id": "root",
-                    "path_on_host": vm["image"],
+                    "path_on_host": image_path,
                     "is_root_device": True,
                     "is_read_only": True,
                 },

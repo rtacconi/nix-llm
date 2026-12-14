@@ -281,6 +281,76 @@ class VmmJailAndGuestTests(unittest.TestCase):
             f"stdout={res['stdout']!r} stderr={res['stderr']!r} status={res['status_parsed']!r}",
         )
 
+    def test_guest_perf_event_open_killed_by_seccomp(self) -> None:
+        """Design §2.4, Test 11 & round-2 ruling: since PERF_EVENTS=y on x86_64,
+        a guest workload invoking perf_event_open (syscall 298) must be killed by
+        seccomp (SIGSYS = 31)."""
+        # Build a tiny guest erofs image containing nsbx-stage2, the repo's real
+        # policy/seccomp/*.toml, and a minimal C binary that calls perf_event_open(2).
+        expr = f"""
+        let
+          flake = builtins.getFlake "{REPO_ROOT}";
+          pkgs = flake.inputs.nixpkgs.legacyPackages.x86_64-linux;
+          nsbx = flake.packages.x86_64-linux.nsbx;
+          probe = pkgs.runCommand "perf-probe" {{ nativeBuildInputs = [ pkgs.stdenv.cc ]; }} ''
+            mkdir -p $out/bin
+            cat > probe.c <<'EOF'
+            #include <unistd.h>
+            #include <sys/syscall.h>
+            int main(void) {{
+              syscall(SYS_perf_event_open, 0, 0, -1, -1, 0);
+              return 0;
+            }}
+            EOF
+            cc -O2 probe.c -o $out/bin/perf-probe
+          '';
+          info = pkgs.closureInfo {{ rootPaths = [ probe nsbx ]; }};
+          image = pkgs.runCommand "perf-probe-guest.erofs" {{ nativeBuildInputs = [ pkgs.erofs-utils ]; }} ''
+            root=$TMPDIR/root
+            mkdir -p "$root"
+            for p in $(cat ${{info}}/store-paths); do
+              mkdir -p "$root/$(dirname "$p")"
+              cp -a "$p" "$root/$p"
+            done
+            ln -s ${{nsbx}}/bin/nsbx-stage2 "$root/init"
+            ln -s ${{probe}}/bin "$root/bin"
+            mkdir -p "$root/etc/nsbx/seccomp" "$root/dev" "$root/proc" "$root/sys" \
+              "$root/tmp" "$root/workspace" "$root/dev/shm" "$root/.nsbx/cg"
+            cp ${{flake}}/policy/seccomp/*.toml "$root/etc/nsbx/seccomp/"
+            mkfs.erofs -T 0 -U 00000000-0000-0000-0000-000000000000 --quiet "$out" "$root"
+          '';
+        in pkgs.runCommand "perf-probe-bundle" {{}} ''
+          mkdir -p $out
+          ln -s ${{probe}} $out/env
+          ln -s ${{image}} $out/image.erofs
+          cp ${{info}}/store-paths $out/store-paths
+        ''
+        """
+        build = subprocess.run(
+            ["nix", "build", "--impure", "--no-link", "--print-out-paths", "--expr", expr],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(build.returncode, 0, f"failed to build perf-probe bundle: {build.stderr}")
+        bundle = Path(build.stdout.strip().splitlines()[-1])
+
+        res = boot_direct_firecracker_guest(
+            ["perf-probe"],
+            production=False,
+            image_override=bundle / "image.erofs",
+            env_override=str((bundle / "env").resolve()),
+            closure_override=[p for p in (bundle / "store-paths").read_text().splitlines() if p],
+        )
+        exits = [r for r in res["status_parsed"] if "exit" in r or "signal" in r]
+        self.assertTrue(exits, f"no exit record: {res['status_parsed']}")
+        self.assertEqual(
+            exits[-1].get("signal"),
+            31,
+            f"expected SIGSYS (31) for perf_event_open in guest, got: {exits[-1]}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -21,9 +21,11 @@ class PolicyKernelNixCiTests(unittest.TestCase):
         cls.bin_dir = build_dev_binaries()
 
     def test_guest_kernel_config_disables_forbidden_symbols(self) -> None:
-        """Design §2.4 & Test 11: the guest kernel .config must build in required drivers
-        and disable every forbidden symbol (USER_NS, MODULES, KVM, BPF_SYSCALL, IO_URING,
-        USERFAULTFD, PERF_EVENTS, KEXEC, DEVMEM, SERIAL_8250_CONSOLE, VIRTIO_NET, INET)."""
+        """Design §2.4, Test 11 & round-2 ruling: the guest kernel .config must build in
+        required drivers and disable every forbidden symbol (USER_NS, MODULES, KVM,
+        BPF_SYSCALL, IO_URING, USERFAULTFD, KEXEC, DEVMEM, SERIAL_8250_CONSOLE,
+        VIRTIO_NET, INET). PERF_EVENTS=y is expected on x86_64; flake.nix must not
+        request `PERF_EVENTS = no`, and no policy/seccomp/*.toml may allow perf_event_open."""
         kernel_out = nix_build_out(".#nsbx-guest-kernel")
         config_path = kernel_out / ".config"
         self.assertTrue(config_path.is_file(), f"missing {config_path}")
@@ -46,6 +48,7 @@ class PolicyKernelNixCiTests(unittest.TestCase):
             "CONFIG_SECURITY_LANDLOCK",
             "CONFIG_SECCOMP_FILTER",
             "CONFIG_PID_NS",
+            "CONFIG_PERF_EVENTS",
         ]
         for sym in required_yes:
             self.assertEqual(cfg.get(sym), "y", f"required symbol {sym} is {cfg.get(sym)!r}, want 'y'")
@@ -57,7 +60,6 @@ class PolicyKernelNixCiTests(unittest.TestCase):
             "CONFIG_BPF_SYSCALL",
             "CONFIG_IO_URING",
             "CONFIG_USERFAULTFD",
-            "CONFIG_PERF_EVENTS",
             "CONFIG_KEXEC",
             "CONFIG_DEVMEM",
             "CONFIG_SERIAL_8250_CONSOLE",
@@ -70,6 +72,23 @@ class PolicyKernelNixCiTests(unittest.TestCase):
             {},
             f"forbidden guest kernel config symbols are enabled: {enabled_forbidden}",
         )
+
+        # Round-2 ruling: flake.nix must not request `PERF_EVENTS = no` (silently ignored).
+        flake_text = (REPO_ROOT / "flake.nix").read_text()
+        self.assertNotRegex(
+            flake_text,
+            r"(?m)^\s*PERF_EVENTS\s*=\s*no\b",
+            "flake.nix still requests `PERF_EVENTS = no` contrary to design §2.4 and round-2 ruling",
+        )
+
+        # Round-2 ruling: no seccomp profile may allow `perf_event_open`.
+        for toml_path in sorted((REPO_ROOT / "policy" / "seccomp").glob("*.toml")):
+            text = toml_path.read_text()
+            self.assertNotRegex(
+                text,
+                r'name\s*=\s*"perf_event_open"',
+                f"{toml_path.name} must not allow perf_event_open",
+            )
 
     def test_policy_json_rejects_vm_json_for_namespace_profile(self) -> None:
         """Design §2.3: policy.json's `vm` object must be present *exactly* for microVM

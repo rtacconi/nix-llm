@@ -238,7 +238,9 @@ class SupervisorMicrovmTests(unittest.TestCase):
             log_f.close()
             try:
                 try:
-                    rc = proc.wait(timeout=4.0)
+                    # Unoptimized debug-build SHA-256 of the ~150 MiB erofs image
+                    # takes several seconds; allow enough time before concluding it started.
+                    rc = proc.wait(timeout=20.0)
                 except subprocess.TimeoutExpired:
                     stop_supervisor(proc, sock_path)
                     self.fail(
