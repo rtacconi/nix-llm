@@ -252,12 +252,14 @@
               # Hardening: the forbidden attack-surface symbols are off
               # (design §2.4). vsock keeps NET, but no IPv4/IPv6. IO_URING is
               # `default y` with its prompt behind `if EXPERT`, so EXPERT is
-              # turned on to make it (and BLK_DEV_UBLK) configurable. PERF_EVENTS
-              # cannot be disabled on x86_64: `config X86` unconditionally
-              # `select`s it, and the arch uses perf/trace types unguarded in
-              # trace_events.h, mm/fault.c and irq_vectors.h, so the request is
-              # recorded but remains `y` (a documented dispute; a dedicated
-              # minimal config is a larger follow-up).
+              # turned on to make it (and BLK_DEV_UBLK) configurable.
+              # PERF_EVENTS is the one exception: on x86_64 `config X86` selects
+              # it unconditionally, so it stays `y`. It is closed at the syscall
+              # instead — no `policy/seccomp/*.toml` allows `perf_event_open`,
+              # and a workload that calls it ends as `seccomp_kill` (§2.4). The
+              # kernel expression deliberately does not request
+              # `PERF_EVENTS = no`, because a silently ignored request would
+              # hide the real value.
               EXPERT = yes;
               USER_NS = no;
               MODULES = no;
@@ -266,7 +268,6 @@
               IO_URING = no;
               BLK_DEV_UBLK = no;
               USERFAULTFD = no;
-              PERF_EVENTS = no;
               KEXEC = no;
               DEVMEM = no;
               SERIAL_8250_CONSOLE = no;
