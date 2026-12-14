@@ -145,8 +145,16 @@ Built in, with no loadable modules: `VIRTIO_MMIO`, `VIRTIO_BLK`,
 `SECCOMP_FILTER`, `PID_NS` and `USER_NS=n`.
 
 Off: `NET` apart from vsock, `MODULES`, `KVM`, `BPF_SYSCALL`, `IO_URING`,
-`USERFAULTFD`, `PERF_EVENTS`, `KEXEC`, `DEVMEM`, `SERIAL_8250_CONSOLE` and
-`VIRTIO_NET`.
+`USERFAULTFD`, `KEXEC`, `DEVMEM`, `SERIAL_8250_CONSOLE` and `VIRTIO_NET`.
+
+`PERF_EVENTS` is the one exception. On x86_64 (the only architecture, Q5)
+`config X86` selects it unconditionally and the arch code uses perf types
+without guards, so it cannot be turned off without patching the kernel, which
+this design does not do. It stays `y` and is closed at the syscall instead:
+no seccomp profile allows `perf_event_open`, so a workload that calls it ends
+as `seccomp_kill` (T3). The kernel expression does not request
+`PERF_EVENTS = no`: a request the build silently ignores would hide the real
+value.
 
 Stage 2 in guest mode checks the Landlock ABI (≥ 3) and the cgroup v2
 controllers at boot, and stops on a mismatch (§3.5).
@@ -487,8 +495,10 @@ It does not skip. Each probe has its positive control and benign twin, as
 10. **Build** `nix build .#python-compute-vm-guest --rebuild` and `nix build
     .#nsbx-guest-kernel --rebuild` are bit-for-bit reproducible.
 11. **Build** The guest kernel `.config` contains every symbol required in
-    §2.4, and none of the forbidden ones. The check is a script over the
-    config in the derivation.
+    §2.4, and none of the forbidden ones. `PERF_EVENTS=y` is expected on
+    x86_64 (§2.4); instead, no `policy/seccomp/*.toml` allows
+    `perf_event_open`, and a guest workload calling it ends as
+    `seccomp_kill`. The check is a script over the config in the derivation.
 12. **Build** `closure-audit` over the guest image lists exactly the runtime's
     allowlisted executables plus `/init`.
 
