@@ -104,6 +104,25 @@ pub fn mount_cgroup2(target: &CStr) -> Result<(), Error> {
     }
 }
 
+pub fn mount_sysfs(target: &CStr) -> Result<(), Error> {
+    // SAFETY: `target` is a directory in this mount namespace. The source and
+    // fstype are the constant "sysfs".
+    let rc = unsafe {
+        libc::mount(
+            c"sysfs".as_ptr(),
+            target.as_ptr(),
+            c"sysfs".as_ptr(),
+            (libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC) as libc::c_ulong,
+            std::ptr::null(),
+        )
+    };
+    if rc < 0 {
+        Err(Error::last("mount sysfs"))
+    } else {
+        Ok(())
+    }
+}
+
 pub fn mount_proc_full(target: &CStr) -> Result<(), Error> {
     // Full proc so stage 2 can replace meminfo and cpuinfo. `hidepid` still
     // hides other processes. Sensitive files are masked by the caller.

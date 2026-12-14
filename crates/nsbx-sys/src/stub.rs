@@ -294,6 +294,9 @@ pub fn mount_tmpfs(_target: &CStr, _options: &CStr) -> Result<(), Error> {
 pub fn mount_cgroup2(_target: &CStr) -> Result<(), Error> {
     no("mount")
 }
+pub fn mount_sysfs(_target: &CStr) -> Result<(), Error> {
+    no("mount")
+}
 pub fn mount_proc_subset(_target: &CStr) -> Result<(), Error> {
     no("mount")
 }

@@ -17,8 +17,8 @@ pub use fd::{
 };
 pub use mount::{
     bind_tree, bind_with, landlock_abi, make_rprivate, mount_cgroup2, mount_flags, mount_proc_full,
-    mount_proc_subset, mount_setattr_fd, mount_tmpfs, open_tree_clone, pivot_root_detach,
-    unshare_mount_ns,
+    mount_proc_subset, mount_setattr_fd, mount_sysfs, mount_tmpfs, open_tree_clone,
+    pivot_root_detach, unshare_mount_ns,
 };
 pub use notify::Watch;
 pub use process::{

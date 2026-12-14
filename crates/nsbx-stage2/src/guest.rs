@@ -42,7 +42,10 @@ fn main_(spec: Spec) -> Result<(), Error> {
     // Debug: report the virtio devices the guest sees.
     if let Ok(dir) = std::fs::read_dir("/sys/bus/virtio/devices") {
         for e in dir.flatten() {
-            eprintln!("guest-stage2: virtio dev {}", e.file_name().to_string_lossy());
+            eprintln!(
+                "guest-stage2: virtio dev {}",
+                e.file_name().to_string_lossy()
+            );
         }
     }
     // Connect the three vsock ports. The status connection carries the setup
@@ -156,6 +159,8 @@ fn mount_guest(spec: &Spec) -> Result<(), Error> {
     // `subset=pid` option is rejected; `hidepid=invisible` hides the other
     // (uid 0) process from the uid 1000 workload instead.
     nsbx_sys::mount_proc_full(&c("/proc")?)?;
+    mkdir("/sys")?;
+    nsbx_sys::mount_sysfs(&c("/sys")?)?;
     mkdir("/workspace")?;
     nsbx_sys::mount_tmpfs(
         &c("/workspace")?,

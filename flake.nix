@@ -133,8 +133,9 @@
                 mkdir -p "$root/etc/nsbx/seccomp"
                 cp ${./policy/seccomp}/*.toml "$root/etc/nsbx/seccomp/"
                 # The root is read-only, so every mountpoint must already exist.
-                mkdir -p "$root/dev" "$root/proc" "$root/tmp" "$root/workspace" \
-                  "$root/dev/shm" "$root/.nsbx/cg" "$root/workspace/out"
+                mkdir -p "$root/dev" "$root/proc" "$root/sys" "$root/tmp" \
+                  "$root/workspace" "$root/dev/shm" "$root/.nsbx/cg" \
+                  "$root/workspace/out"
                 mkfs.erofs -T 0 -U 00000000-0000-0000-0000-000000000000 --quiet "$out" "$root"
               '';
           vmmCmdline = "console=none 8250.nr_uarts=0 reboot=k panic=-1 ro root=/dev/vda rootfstype=erofs init=/init nsbx.spec=/dev/vdb lsm=landlock";
