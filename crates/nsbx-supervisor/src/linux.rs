@@ -344,7 +344,7 @@ fn serve_loop(stream: &UnixStream, host: &Host<'_>, live: &mut Option<Live>) -> 
                         send_error(fd, "job_id was already used with a different request")?;
                         return Ok(());
                     }
-                    *live = Some(start_job(fd, &submit, host)?);
+                    *live = start_job(fd, &submit, host)?;
                 }
                 FrameType::Credit => {
                     let credit = msg::Credit::parse(&payload).map_err(|e| e.to_string())?;
@@ -433,7 +433,7 @@ struct Host<'a> {
     vm: Option<crate::vm::Host>,
 }
 
-fn start_job(fd: i32, submit: &Submit, host: &Host<'_>) -> Result<Live, String> {
+fn start_job(fd: i32, submit: &Submit, host: &Host<'_>) -> Result<Option<Live>, String> {
     let Host {
         policy,
         seccomp,
@@ -647,7 +647,7 @@ fn start_job(fd: i32, submit: &Submit, host: &Host<'_>) -> Result<Live, String> 
     )?;
     let epoch = Epoch::new();
     let ticket = epoch.ticket();
-    Ok(Live {
+    Ok(Some(Live {
         id: submit.job_id.to_string(),
         hash: submit.request_hash.clone(),
         policy_hash: tied.policy_hash,
@@ -683,7 +683,7 @@ fn start_job(fd: i32, submit: &Submit, host: &Host<'_>) -> Result<Live, String> 
         vm_exit: None,
         vm_cleanup: None,
         vm_term: None,
-    })
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -696,7 +696,7 @@ fn start_microvm_job(
     profile: &nsbx_policy::Profile,
     effective: &serde_json::Value,
     tied: &TiedRuntime,
-) -> Result<Live, String> {
+) -> Result<Option<Live>, String> {
     let vm_policy = tied
         .vm
         .as_ref()
@@ -810,14 +810,20 @@ fn start_microvm_job(
     let (status, stdout, stderr, status_term) =
         match crate::vm::accept_vsock(vsock, Duration::from_millis(vm_cfg.boot_timeout_ms)) {
             Ok(streams) => streams,
-            Err(err) => {
-                // The guest never connected: kill the VMM, drop the cgroup and
-                // remove the per-job directory instead of leaking them.
+            Err(_) => {
+                // The guest never connected before `boot_timeout_ms` (design
+                // §3.3 step 7). Tear the job down, then emit
+                // `Exited{reason: "setup_failed", stage: "boot"}` so the client
+                // gets a `ResultV1` instead of a dropped connection, and keep
+                // the socket open for the next job.
                 let _ = running.job.kill();
                 let _ = running.job.wait_empty(Duration::from_secs(2));
                 let _ = running.job.remove();
                 crate::vm::remove_job_dir(&vm_host.vm_dir, &id);
-                return Err(err);
+                let payload =
+                    encode_vm_setup_failed(&id, runtime, &tied.policy_hash, "boot", started)?;
+                send_raw(fd, &payload)?;
+                return Ok(None);
             }
         };
     let warden = match crate::warden::spawn(stdout, stderr, status, output_cap, true) {
@@ -840,7 +846,7 @@ fn start_microvm_job(
     };
     let epoch = Epoch::new();
     let ticket = epoch.ticket();
-    Ok(Live {
+    Ok(Some(Live {
         id: submit.job_id.to_string(),
         hash: submit.request_hash.clone(),
         policy_hash: tied.policy_hash.clone(),
@@ -876,7 +882,7 @@ fn start_microvm_job(
         vm_exit: None,
         vm_cleanup: Some((vm_host.vm_dir.clone(), id)),
         vm_term: Some(status_term),
-    })
+    }))
 }
 
 fn pump(sock: i32, job: &mut Live) -> Result<(), String> {
@@ -1570,6 +1576,46 @@ fn encode(ty: FrameType, payload: &[u8]) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
     frame::encode(ty, payload, &mut buf).map_err(|e| e.to_string())?;
     Ok(buf)
+}
+
+/// Encode the terminal `Exited` frame for a microVM setup failure that happens
+/// before a warden exists (e.g. the §3.3 step 7 boot timeout). The caller has
+/// already torn the job down; this only reports the `ResultV1` so the client
+/// sees `setup_failed` at `stage` instead of a dropped connection.
+fn encode_vm_setup_failed(
+    id: &str,
+    runtime: &str,
+    policy_hash: &str,
+    stage: &str,
+    started: Instant,
+) -> Result<Vec<u8>, String> {
+    let result = ResultV1 {
+        job_id: id.parse().map_err(|_| "job id".to_string())?,
+        reason: TerminationReason::SetupFailed,
+        stage: Some(stage.to_string()),
+        exit_code: None,
+        signal: None,
+        wall_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        cpu_user_us: 0,
+        cpu_sys_us: 0,
+        memory_peak_bytes: 0,
+        oom_kills: 0,
+        pids_limit_hits: 0,
+        stdout_bytes: 0,
+        stderr_bytes: 0,
+        output_truncated: false,
+        artifacts: Vec::new(),
+        cleanup: Cleanup::Ok,
+        runtime: runtime.to_string(),
+        policy_hash: policy_hash.to_string(),
+        insecure_dev_mode: dev_mode(),
+        backend: msg::Backend::Microvm,
+        memory_peak_source: msg::PeakSource::Host,
+    };
+    encode(
+        FrameType::Exited,
+        &serde_json::to_vec(&result).map_err(|e| e.to_string())?,
+    )
 }
 
 fn write_all(fd: i32, mut buf: &[u8]) -> Result<(), String> {
