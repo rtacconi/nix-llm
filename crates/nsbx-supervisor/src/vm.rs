@@ -37,14 +37,12 @@ pub struct Host {
 /// from this fixed struct, never from request strings, and has no network,
 /// balloon, MMDS, entropy, logger or metrics section.
 #[derive(Serialize)]
-#[serde(rename_all = "kebab-case")]
 struct FcBootSource {
     kernel_image_path: &'static str,
     boot_args: String,
 }
 
 #[derive(Serialize)]
-#[serde(rename_all = "kebab-case")]
 struct FcDrive {
     drive_id: &'static str,
     path_on_host: &'static str,
@@ -53,7 +51,6 @@ struct FcDrive {
 }
 
 #[derive(Serialize)]
-#[serde(rename_all = "kebab-case")]
 struct FcMachine {
     vcpu_count: u32,
     mem_size_mib: u64,
