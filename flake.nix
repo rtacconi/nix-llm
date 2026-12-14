@@ -107,10 +107,13 @@
             : > $out/resolv.conf
           '';
           info = pkgs.closureInfo { rootPaths = [ env etc ]; };
-          # The guest root image: the runtime closure at its real store paths,
-          # a static stage 2 as /init, /bin -> env, the /etc skeleton, and the
-          # seccomp sources baked at /etc/nsbx/seccomp so the guest can compile
-          # the workload filter without the host (design §3.5 step 6).
+          # The guest root image holds the runtime closure AND nsbx-stage2 (the
+          # init) and its closure, all at their real store paths.
+          guestInfo = pkgs.closureInfo { rootPaths = [ env etc nsbx ]; };
+          # The guest root image: the runtime closure plus stage 2 at their real
+          # store paths, /init -> stage 2, /bin -> env, the /etc skeleton, and
+          # the seccomp sources baked at /etc/nsbx/seccomp so the guest can
+          # compile the workload filter without the host (design §3.5 step 6).
           guestImage =
             pkgs.runCommand "${name}-guest.erofs"
               {
@@ -119,7 +122,7 @@
               ''
                 root=$TMPDIR/root
                 mkdir -p "$root"
-                for p in $(cat ${info}/store-paths); do
+                for p in $(cat ${guestInfo}/store-paths); do
                   mkdir -p "$root/$(dirname "$p")"
                   cp -a "$p" "$root/$p"
                 done
@@ -129,9 +132,12 @@
                 chmod -R u+w "$root/etc"
                 mkdir -p "$root/etc/nsbx/seccomp"
                 cp ${./policy/seccomp}/*.toml "$root/etc/nsbx/seccomp/"
+                # The root is read-only, so every mountpoint must already exist.
+                mkdir -p "$root/dev" "$root/proc" "$root/tmp" "$root/workspace" \
+                  "$root/dev/shm" "$root/.nsbx/cg" "$root/workspace/out"
                 mkfs.erofs -T 0 -U 00000000-0000-0000-0000-000000000000 --quiet "$out" "$root"
               '';
-          vmmCmdline = "console=none 8250.nr_uarts=0 reboot=k panic=-1 ro root=/dev/vda rootfstype=erofs init=/init nsbx.spec=/dev/vdb";
+          vmmCmdline = "console=none 8250.nr_uarts=0 reboot=k panic=-1 ro root=/dev/vda rootfstype=erofs init=/init nsbx.spec=/dev/vdb lsm=landlock";
           vmmSeccomp = pkgs.runCommand "vmm-seccomp.bin" { nativeBuildInputs = [ nsbx ]; } ''
             ${nsbx}/bin/nsbx-policy vmm-seccomp --seccomp-dir ${./policy/seccomp} --out "$out"
           '';
@@ -196,11 +202,51 @@
             find ${env}/bin \( -type f -o -type l \) | sort > $out/executables
           '';
       # The guest kernel (design §2.4). Shared by every microVM runtime. The
-      # minimal guest config (§2.4) is a follow-up; this pins the LTS vmlinux.
+      # required drivers are built in (Firecracker has no PCI, and the erofs
+      # root must mount without modules); the forbidden hardening symbols are
+      # disabled.
       guestKernelOf = pkgs:
+        let
+          # Force the option past the nixpkgs common-config defaults.
+          yes = pkgs.lib.mkForce pkgs.lib.kernel.yes;
+          kernel = pkgs.linuxPackages_6_12.kernel.override {
+            structuredExtraConfig = {
+              # virtio (mmio) + block + vsock, built in: Firecracker exposes
+              # MMIO virtio devices and the guest has no module loading.
+              VIRTIO = yes;
+              VIRTIO_MMIO = yes;
+              VIRTIO_BLK = yes;
+              VSOCKETS = yes;
+              VIRTIO_VSOCKETS = yes;
+              # Firecracker advertises its devices via ACPI (DSDT). The legacy
+              # `virtio_mmio.device=` cmdline path double-registers the MMIO
+              # region and fails with -EBUSY on kernel 6.12; drop it and rely
+              # on the ACPI path only.
+              VIRTIO_MMIO_CMDLINE_DEVICES = pkgs.lib.mkForce pkgs.lib.kernel.no;
+              # Read-only root and tmpfs.
+              EROFS_FS = yes;
+              TMPFS = yes;
+              # /dev/vda and /dev/vdb must exist for root= and nsbx.spec=.
+              DEVTMPFS = yes;
+              DEVTMPFS_MOUNT = yes;
+              # Namespace and confinement machinery the guest stage 2 needs.
+              CGROUPS = yes;
+              MEMCG = yes;
+              CGROUP_PIDS = yes;
+              CGROUP_CPUACCT = yes;
+              PID_NS = yes;
+              SECURITY_LANDLOCK = yes;
+              SECCOMP = yes;
+              SECCOMP_FILTER = yes;
+              # No network device is ever attached.
+              VIRTIO_NET = pkgs.lib.mkForce pkgs.lib.kernel.no;
+            };
+          };
+        in
         pkgs.runCommand "nsbx-guest-kernel" { } ''
           mkdir -p $out
-          cp ${pkgs.linuxPackages_6_12.kernel.dev}/vmlinux $out/vmlinux
+          cp ${kernel.dev}/vmlinux $out/vmlinux
+          cp ${kernel.dev}/lib/modules/${kernel.modDirVersion}/build/.config $out/.config
         '';
     in
     {

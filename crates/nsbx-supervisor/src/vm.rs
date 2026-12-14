@@ -290,7 +290,16 @@ pub fn spawn(
         let _ = fs::remove_dir_all(&vsock.job_dir);
         return Err("job spec exceeds 1 MiB".into());
     }
-    if let Err(e) = write("spec", spec)
+    // Firecracker reports the block-device size of a drive in whole 512-byte
+    // sectors, so a spec that is not a multiple of 512 would be truncated.
+    // Pad with NULs; stage 2 strips them when it reads /dev/vdb.
+    let mut spec_padded = spec.as_bytes().to_vec();
+    let rem = spec_padded.len() % 512;
+    if rem != 0 {
+        spec_padded.resize(spec_padded.len() + (512 - rem), 0);
+    }
+    if let Err(e) = fs::write(vsock.job_dir.join("spec"), &spec_padded)
+        .map_err(|e| format!("spec: {e}"))
         .and_then(|_| write("fc.json", &fc_json))
         .and_then(|_| {
             fs::write(vsock.job_dir.join("vmm-seccomp.bin"), vmm_seccomp)

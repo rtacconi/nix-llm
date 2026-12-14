@@ -85,6 +85,25 @@ pub fn mount_tmpfs(target: &CStr, options: &CStr) -> Result<(), Error> {
     }
 }
 
+pub fn mount_cgroup2(target: &CStr) -> Result<(), Error> {
+    // SAFETY: `target` is a directory in this mount namespace. The source and
+    // fstype are the constant "cgroup2".
+    let rc = unsafe {
+        libc::mount(
+            c"cgroup2".as_ptr(),
+            target.as_ptr(),
+            c"cgroup2".as_ptr(),
+            (libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC) as libc::c_ulong,
+            std::ptr::null(),
+        )
+    };
+    if rc < 0 {
+        Err(Error::last("mount cgroup2"))
+    } else {
+        Ok(())
+    }
+}
+
 pub fn mount_proc_full(target: &CStr) -> Result<(), Error> {
     // Full proc so stage 2 can replace meminfo and cpuinfo. `hidepid` still
     // hides other processes. Sensitive files are masked by the caller.

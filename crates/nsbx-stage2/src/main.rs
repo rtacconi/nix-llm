@@ -15,7 +15,15 @@ fn main() {
         Some("vmm") => vmm::run(),
         Some("guest") => guest::run(),
         Some("hold") => hold(),
-        _ => hold(),
+        _ => {
+            // `/init` in the guest image is a symlink to this binary with no
+            // arguments, and it runs as PID 1 there (design §3.5).
+            if std::process::id() == 1 {
+                guest::run()
+            } else {
+                hold()
+            }
+        }
     }
 }
 
@@ -204,6 +212,13 @@ pub(crate) fn parse_spec(text: &str) -> Result<Spec, String> {
     let mut collect = Vec::new();
     let mut proc_full = false;
     let mut memory_bytes = 0;
+    let mut storage = nsbx_policy::profile::Storage {
+        workspace_bytes: 128 * 1024 * 1024,
+        tmp_bytes: 64 * 1024 * 1024,
+        shm_bytes: 64 * 1024 * 1024,
+        headroom_bytes: 256 * 1024 * 1024,
+    };
+    let mut pids = 64;
     if lines.next().is_some_and(|l| l == "profile") {
         profile = Some(next_line(&mut lines)?);
         if lines.next().is_some_and(|l| l == "policy") {
@@ -241,6 +256,20 @@ pub(crate) fn parse_spec(text: &str) -> Result<Spec, String> {
                             .map_err(|_| "memory_bytes".to_string())?;
                     }
                 }
+                "storage" => {
+                    let parse = |l: String| -> Result<u64, String> {
+                        l.parse().map_err(|_| "storage size".to_string())
+                    };
+                    storage.workspace_bytes = parse(next_line(&mut lines)?)?;
+                    storage.tmp_bytes = parse(next_line(&mut lines)?)?;
+                    storage.shm_bytes = parse(next_line(&mut lines)?)?;
+                    storage.headroom_bytes = parse(next_line(&mut lines)?)?;
+                }
+                "pids" => {
+                    pids = next_line(&mut lines)?
+                        .parse()
+                        .map_err(|_| "pids".to_string())?;
+                }
                 other => return Err(format!("unexpected spec line {other}")),
             }
         }
@@ -257,6 +286,8 @@ pub(crate) fn parse_spec(text: &str) -> Result<Spec, String> {
         collect,
         proc_full,
         memory_bytes,
+        storage,
+        pids,
     })
 }
 

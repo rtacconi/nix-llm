@@ -694,6 +694,20 @@ fn start_microvm_job(
         spec.push_str(&memory.to_string());
         spec.push('\n');
     }
+    // Guest tmpfs sizes and the workload pids limit come from the profile; the
+    // guest mounts tmpfs with these sizes and bounds its workload cgroup.
+    spec.push_str("storage\n");
+    spec.push_str(&profile.storage.workspace_bytes.to_string());
+    spec.push('\n');
+    spec.push_str(&profile.storage.tmp_bytes.to_string());
+    spec.push('\n');
+    spec.push_str(&profile.storage.shm_bytes.to_string());
+    spec.push('\n');
+    spec.push_str(&profile.storage.headroom_bytes.to_string());
+    spec.push('\n');
+    spec.push_str("pids\n");
+    spec.push_str(&pids.to_string());
+    spec.push('\n');
     send_json(
         fd,
         FrameType::Accepted,

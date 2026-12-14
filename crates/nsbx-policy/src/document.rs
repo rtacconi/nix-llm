@@ -5,8 +5,9 @@ use serde::{Deserialize, Serialize};
 use crate::hash::{self, mix};
 
 /// The guest kernel command line pinned by the supervisor. `policy.json.vm.cmdline`
-/// must equal this string for this schema version (design §2.3).
-pub const VMM_CMDLINE: &str = "console=none 8250.nr_uarts=0 reboot=k panic=-1 ro root=/dev/vda rootfstype=erofs init=/init nsbx.spec=/dev/vdb";
+/// must equal this string for this schema version (design §2.3). `lsm=landlock`
+/// enables Landlock in the guest kernel (§2.4).
+pub const VMM_CMDLINE: &str = "console=none 8250.nr_uarts=0 reboot=k panic=-1 ro root=/dev/vda rootfstype=erofs init=/init nsbx.spec=/dev/vdb lsm=landlock";
 
 /// Fixed vsock port assignment (design §2.9). The supervisor accepts exactly one
 /// connection on each and never opens any other CID/port.

@@ -15,30 +15,52 @@ const STDOUT_PORT: u32 = 1025;
 const STDERR_PORT: u32 = 1026;
 
 pub fn run() {
+    eprintln!("guest-stage2: starting");
     let spec = match read_spec() {
         Ok(spec) => spec,
-        Err(err) => fail_setup(&err),
+        Err(err) => {
+            eprintln!("guest-stage2: read_spec failed: {err}");
+            fail_setup(&err);
+        }
     };
     if let Err(err) = main_(spec) {
+        eprintln!("guest-stage2: main failed: {err}");
         fail_setup(&err.to_string());
     }
 }
 
 fn main_(spec: Spec) -> Result<(), Error> {
+    eprintln!("guest-stage2: mounting");
     mount_guest(&spec)?;
+    eprintln!("guest-stage2: landlock abi");
     if nsbx_sys::landlock_abi()? < 3 {
         return Err(Error::from_io(
             "features",
             std::io::Error::other("Landlock ABI is below 3"),
         ));
     }
+    // Debug: report the virtio devices the guest sees.
+    if let Ok(dir) = std::fs::read_dir("/sys/bus/virtio/devices") {
+        for e in dir.flatten() {
+            eprintln!("guest-stage2: virtio dev {}", e.file_name().to_string_lossy());
+        }
+    }
     // Connect the three vsock ports. The status connection carries the setup
     // record first and the exit record last; stdout/stderr are the workload's.
+    eprintln!("guest-stage2: vsock connect");
     let status = nsbx_sys::vsock_connect(VSOCK_CID, STATUS_PORT)?;
     let stdout = nsbx_sys::vsock_connect(VSOCK_CID, STDOUT_PORT)?;
     let stderr = nsbx_sys::vsock_connect(VSOCK_CID, STDERR_PORT)?;
     // Compile the workload seccomp from the baked sources before any drop.
+    eprintln!("guest-stage2: compile seccomp");
     let programs = compile_profile(&spec)?;
+    // The workload cgroup: guest RAM minus headroom, with no swap and
+    // oom.group so a guest OOM kills the workload, not the guest (design §3.5).
+    let guest_mem = spec
+        .memory_bytes
+        .saturating_sub(spec.storage.headroom_bytes);
+    setup_workload_cgroup(guest_mem, spec.pids)?;
+    eprintln!("guest-stage2: setup done, forking");
     write_all(status.as_raw_fd(), b"{\"setup\":true}\n")?;
 
     let pid = nsbx_sys::fork_process()?;
@@ -55,12 +77,14 @@ fn main_(spec: Spec) -> Result<(), Error> {
     let items = crate::collect::gather(&spec.collect);
     let code = waited.code.unwrap_or(99);
     let signal = waited.signal;
+    let oom = guest_oom_kill();
+    let peak = guest_memory_peak();
     let mut line = String::from("{");
     line.push_str(&format!("\"exit\":{code},"));
     if let Some(sig) = signal {
         line.push_str(&format!("\"signal\":{sig},"));
     }
-    line.push_str("\"oom\":false,\"memory_peak_bytes\":0,");
+    line.push_str(&format!("\"oom\":{oom},\"memory_peak_bytes\":{peak},"));
     line.push_str("\"artifacts\":[");
     for (i, item) in items.iter().enumerate() {
         if i > 0 {
@@ -90,6 +114,8 @@ fn child(
 ) -> Result<(), Error> {
     let _ = nsbx_sys::dup2(stdout, 1);
     let _ = nsbx_sys::dup2(stderr, 2);
+    // Move this process into the workload cgroup before it runs the job.
+    let _ = std::fs::write("/.nsbx/cg/workload/cgroup.procs", "0\n");
     if spec.production {
         nsbx_sys::assume_workload_uid()?;
     } else {
@@ -121,19 +147,67 @@ fn child(
     Err(nsbx_sys::execve(path, &spec.argv, &env))
 }
 
-fn mount_guest(_spec: &Spec) -> Result<(), Error> {
+fn mount_guest(spec: &Spec) -> Result<(), Error> {
     let mkdir = |p: &str| -> Result<(), Error> {
         std::fs::create_dir_all(p).map_err(|e| Error::from_io("mkdir", e))
     };
     mkdir("/proc")?;
-    nsbx_sys::mount_proc_subset(&c("/proc")?)?;
+    // The guest init is PID 1 in the guest's *initial* pid namespace, so the
+    // `subset=pid` option is rejected; `hidepid=invisible` hides the other
+    // (uid 0) process from the uid 1000 workload instead.
+    nsbx_sys::mount_proc_full(&c("/proc")?)?;
     mkdir("/workspace")?;
-    nsbx_sys::mount_tmpfs(&c("/workspace")?, c"size=128m,mode=755")?;
+    nsbx_sys::mount_tmpfs(
+        &c("/workspace")?,
+        &c(&format!("size={},mode=755", spec.storage.workspace_bytes))?,
+    )?;
     mkdir("/tmp")?;
-    nsbx_sys::mount_tmpfs(&c("/tmp")?, c"size=64m,mode=1777")?;
+    nsbx_sys::mount_tmpfs(
+        &c("/tmp")?,
+        &c(&format!("size={},mode=1777", spec.storage.tmp_bytes))?,
+    )?;
     mkdir("/dev/shm")?;
-    nsbx_sys::mount_tmpfs(&c("/dev/shm")?, c"size=64m,mode=1777")?;
+    nsbx_sys::mount_tmpfs(
+        &c("/dev/shm")?,
+        &c(&format!("size={},mode=1777", spec.storage.shm_bytes))?,
+    )?;
+    // cgroup v2 for the guest workload cgroup. The guest kernel has the
+    // memory/pids/cpu controllers built in (design §2.4).
+    mkdir("/.nsbx/cg")?;
+    nsbx_sys::mount_cgroup2(&c("/.nsbx/cg")?)?;
     Ok(())
+}
+
+fn setup_workload_cgroup(mem: u64, pids: u32) -> Result<(), Error> {
+    std::fs::create_dir_all("/.nsbx/cg/workload").map_err(|e| Error::from_io("cgroup", e))?;
+    let write = |name: &str, body: &str| -> Result<(), Error> {
+        std::fs::write(format!("/.nsbx/cg/workload/{name}"), body)
+            .map_err(|e| Error::from_io("cgroup", e))
+    };
+    write("memory.max", &mem.to_string())?;
+    write("memory.swap.max", "0")?;
+    write("memory.oom.group", "1")?;
+    write("pids.max", &pids.to_string())?;
+    Ok(())
+}
+
+fn guest_oom_kill() -> bool {
+    std::fs::read_to_string("/.nsbx/cg/workload/memory.events")
+        .map(|t| {
+            t.lines().any(|l| {
+                l.strip_prefix("oom_kill ")
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .is_some_and(|v| v > 0)
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn guest_memory_peak() -> u64 {
+    std::fs::read_to_string("/.nsbx/cg/workload/memory.peak")
+        .ok()
+        .and_then(|t| t.trim().parse::<u64>().ok())
+        .unwrap_or(0)
 }
 
 fn compile_profile(spec: &Spec) -> Result<Vec<seccompiler::BpfProgram>, Error> {
@@ -235,10 +309,15 @@ fn add_rule(
 
 fn read_spec() -> Result<Spec, String> {
     let data = std::fs::read("/dev/vdb").map_err(|e| e.to_string())?;
+    eprintln!("guest-stage2: read {} spec bytes", data.len());
+    // The spec drive is a regular file presented as a block device, so
+    // Firecracker zero-pads it to the block size. Strip the padding.
+    let end = data.iter().position(|&b| b == 0).unwrap_or(data.len());
+    let data = &data[..end];
     if data.len() > SPEC_CAP {
         return Err("spec exceeds the size cap".into());
     }
-    let text = String::from_utf8(data).map_err(|_| "spec is not utf-8".to_string())?;
+    let text = String::from_utf8(data.to_vec()).map_err(|_| "spec is not utf-8".to_string())?;
     crate::parse_spec(&text)
 }
 
