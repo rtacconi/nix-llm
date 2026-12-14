@@ -361,9 +361,10 @@ fn serve_loop(stream: &UnixStream, host: &Host<'_>, live: &mut Option<Live>) -> 
                         && job.id == cancel.job_id.to_string()
                     {
                         job.epoch.bump();
-                        job.cancel = Some(
-                            Instant::now() + Duration::from_millis(u64::from(cancel.grace_ms)),
-                        );
+                        // Clamp the client's grace request to the profile's
+                        // io.grace_max_ms (design §3.6 Cancel row: min(grace, profile)).
+                        let grace = cancel.grace_ms.min(job.grace_max_ms);
+                        job.cancel = Some(Instant::now() + Duration::from_millis(u64::from(grace)));
                         if job.vm {
                             // The guest forwards SIGTERM to the workload's process
                             // group on control byte 0x01 (design §2.9).
@@ -398,6 +399,7 @@ struct Live {
     wall_hit: bool,
     cpu_budget_ms: u64,
     cpu_hit: bool,
+    grace_max_ms: u32,
     epoch: Epoch,
     ticket: Ticket,
     cancel: Option<Instant>,
@@ -650,6 +652,7 @@ fn start_job(fd: i32, submit: &Submit, host: &Host<'_>) -> Result<Live, String> 
         wall_hit: false,
         cpu_budget_ms: cpu_ms,
         cpu_hit: false,
+        grace_max_ms: profile.io.grace_max_ms,
         epoch,
         ticket,
         cancel: None,
@@ -842,6 +845,7 @@ fn start_microvm_job(
         wall_hit: false,
         cpu_budget_ms: cpu_ms,
         cpu_hit: false,
+        grace_max_ms: profile.io.grace_max_ms,
         epoch,
         ticket,
         cancel: None,
