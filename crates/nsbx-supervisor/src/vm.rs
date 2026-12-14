@@ -197,6 +197,10 @@ fn check_vm_dir(host: &Host) -> Result<(), String> {
             let ty = ent.file_type().map_err(|e| e.to_string())?;
             if ty.is_dir() && !ty.is_symlink() {
                 fs::remove_dir_all(ent.path()).map_err(|e| e.to_string())?;
+            } else {
+                // A symlink or regular file leftover: unlink it without
+                // following the link.
+                fs::remove_file(ent.path()).map_err(|e| e.to_string())?;
             }
         }
     }
@@ -218,6 +222,51 @@ fn check_kvm() -> Result<(), String> {
         return Err(format!("KVM_CREATE_VM returned {vm_fd}"));
     }
     nsbx_sys::close_fd(vm_fd as i32).map_err(|e| e.to_string())?;
+    // Check 3: the jailed VMM opens /dev/kvm and creates a VM from inside a
+    // throwaway user namespace, so a /dev/kvm that is only usable by the
+    // supervisor's own uid fails the whole start (design §3.2 step 3, E7/E14).
+    check_kvm_in_userns()
+}
+
+/// Prove `KVM_CREATE_VM` works inside a slot-mapped user namespace. A
+/// non-root supervisor maps only its own uid (`map_caller`); root maps a
+/// two-range slot (`map_slot`), matching how a job is actually launched.
+fn check_kvm_in_userns() -> Result<(), String> {
+    let (out_r, out_w) = nsbx_sys::pipe().map_err(|e| e.to_string())?;
+    let (sync_r, sync_w) = nsbx_sys::pipe().map_err(|e| e.to_string())?;
+    let out_w_fd = out_w.as_raw_fd();
+    let sync_r_fd = sync_r.as_raw_fd();
+    let child = nsbx_sys::clone3(
+        nsbx_sys::CloneFlags::NEWUSER | nsbx_sys::CloneFlags::PIDFD,
+        None,
+        move || {
+            let mut byte = [0u8; 1];
+            let _ = nsbx_sys::read_fd(sync_r_fd, &mut byte);
+            let c = CString::new("/dev/kvm").expect("nul");
+            let result: i64 = match nsbx_sys::open_rw(&c) {
+                Ok(fd) => nsbx_sys::ioctl(fd.as_raw_fd(), KVM_CREATE_VM, 0).unwrap_or(-1),
+                Err(_) => -1,
+            };
+            let _ = nsbx_sys::write_fd(out_w_fd, result.to_string().as_bytes());
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    drop(out_w);
+    if nsbx_sys::euid() == 0 {
+        nsbx_sys::map_slot(child.pid, 2_000_000).map_err(|e| e.to_string())?;
+    } else {
+        nsbx_sys::map_caller(child.pid).map_err(|e| e.to_string())?;
+    }
+    nsbx_sys::write_fd(sync_w.as_raw_fd(), b"x").map_err(|e| e.to_string())?;
+    drop(sync_w);
+    nsbx_sys::wait_pidfd(child.pidfd.as_raw_fd()).map_err(|e| e.to_string())?;
+    let mut buf = [0u8; 32];
+    let n = nsbx_sys::read_fd(out_r.as_raw_fd(), &mut buf).map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&buf[..n]);
+    let vm_fd: i64 = text.trim().parse().map_err(|_| "bad KVM probe result".to_string())?;
+    if vm_fd < 0 {
+        return Err("KVM_CREATE_VM failed inside a slot-mapped user namespace".into());
+    }
     Ok(())
 }
 
@@ -327,74 +376,91 @@ pub fn spawn(
         }
     };
     // Memory accounting on the host must include swap=0 and oom.group=1, which
-    // `create_job` writes; the VMM runs inside this cgroup.
+    // `create_job` writes; the VMM runs inside this cgroup. Everything after
+    // `create_job` runs through a closure so that any failure kills the VMM,
+    // removes the cgroup and deletes the per-job directory (design §3.7).
     let firecracker = &vm_policy.vmm;
     let kernel = &vm_policy.kernel;
     let image = &vm_policy.image;
-    let closure = spawn::closure_of(Path::new(firecracker)).map_err(|e| e.to_string())?;
-    let vm_spec = render_vm_spec(
-        firecracker,
-        kernel,
-        image,
-        &vsock.job_dir.display().to_string(),
-        &closure,
-        production,
-    );
+    let job_dir = vsock.job_dir.clone();
+    let mut job = Some(job);
+    let result = (|| -> Result<RunningVm, String> {
+        let closure = spawn::closure_of(Path::new(firecracker)).map_err(|e| e.to_string())?;
+        let vm_spec = render_vm_spec(
+            firecracker,
+            kernel,
+            image,
+            &job_dir.display().to_string(),
+            &closure,
+            production,
+        );
 
-    let program = open_stage2()?;
-    let (report_r, report_w) = nsbx_sys::pipe().map_err(|e| e.to_string())?;
-    let (sync_r, sync_w) = nsbx_sys::pipe().map_err(|e| e.to_string())?;
-    let (spec_r, spec_w) = nsbx_sys::pipe().map_err(|e| e.to_string())?;
-    write_all(spec_w.as_raw_fd(), vm_spec.as_bytes())?;
-    drop(spec_w);
-    let argv0 = CString::new("nsbx-stage2").map_err(|_| "nul".to_string())?;
-    let argv1 = CString::new("vmm").map_err(|_| "nul".to_string())?;
-    let argv_id = CString::new(id.to_string()).map_err(|_| "nul".to_string())?;
-    let program_fd = program.as_raw_fd();
-    let report = report_w.as_raw_fd();
-    let sync = sync_r.as_raw_fd();
-    let spec_fd = spec_r.as_raw_fd();
-    let child = nsbx_sys::clone3(
-        nsbx_sys::CloneFlags::SANDBOX,
-        Some(job.as_fd().as_raw_fd()),
-        move || {
-            let _ = nsbx_sys::dup2(sync, 4);
-            let _ = nsbx_sys::dup2(spec_fd, 5);
-            // No stdout/stderr: Firecracker logs go to /dev/null in the jail.
-            let err = nsbx_sys::stage2_exec(
-                program_fd,
-                &[argv0.as_c_str(), argv1.as_c_str(), argv_id.as_c_str()],
-                report,
-                sync,
-                Some(spec_fd),
-                None,
-            );
-            let _ = nsbx_sys::write_fd(2, err.to_string().as_bytes());
-        },
-    )
-    .map_err(|e| e.to_string())?;
-    drop(report_w);
-    drop(sync_r);
-    drop(spec_r);
-    drop(program);
-    if let Err(err) = spawn::apply_idmap(&idmap, child.pid, idmap_sock) {
-        let _ = job.kill();
-        let _ = job.wait_empty(Duration::from_secs(2));
-        let _ = job.remove();
-        let _ = fs::remove_dir_all(&vsock.job_dir);
-        return Err(err);
-    }
-    write_all(sync_w.as_raw_fd(), b"x")?;
-    drop(sync_w);
-    nonblock(&report_r)?;
-    Ok((
-        RunningVm {
+        let program = open_stage2()?;
+        let (report_r, report_w) = nsbx_sys::pipe().map_err(|e| e.to_string())?;
+        let (sync_r, sync_w) = nsbx_sys::pipe().map_err(|e| e.to_string())?;
+        let (spec_r, spec_w) = nsbx_sys::pipe().map_err(|e| e.to_string())?;
+        write_all(spec_w.as_raw_fd(), vm_spec.as_bytes())?;
+        drop(spec_w);
+        let argv0 = CString::new("nsbx-stage2").map_err(|_| "nul".to_string())?;
+        let argv1 = CString::new("vmm").map_err(|_| "nul".to_string())?;
+        let argv_id = CString::new(id.to_string()).map_err(|_| "nul".to_string())?;
+        let program_fd = program.as_raw_fd();
+        let report = report_w.as_raw_fd();
+        let sync = sync_r.as_raw_fd();
+        let spec_fd = spec_r.as_raw_fd();
+        let job_fd = job.as_ref().expect("job").as_fd().as_raw_fd();
+        let child = nsbx_sys::clone3(
+            nsbx_sys::CloneFlags::SANDBOX,
+            Some(job_fd),
+            move || {
+                // Linux 6.6 clears the capability sets if this image is replaced
+                // before the uid map exists. The parent writes the map, then the
+                // sync byte; exec only after that keeps namespace-root capabilities
+                // (same as spawn.rs). No pre-dup2 here: stage2_exec installs the
+                // keep-list itself.
+                let mut mapped = [0u8; 1];
+                let _ = nsbx_sys::read_fd(sync, &mut mapped);
+                // No stdout/stderr: Firecracker logs go to /dev/null in the jail.
+                let err = nsbx_sys::stage2_exec(
+                    program_fd,
+                    &[argv0.as_c_str(), argv1.as_c_str(), argv_id.as_c_str()],
+                    report,
+                    sync,
+                    Some(spec_fd),
+                    None,
+                );
+                let _ = nsbx_sys::write_fd(2, err.to_string().as_bytes());
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        drop(report_w);
+        drop(sync_r);
+        drop(spec_r);
+        drop(program);
+        if let Err(err) = spawn::apply_idmap(&idmap, child.pid, idmap_sock) {
+            return Err(err);
+        }
+        write_all(sync_w.as_raw_fd(), b"x")?;
+        drop(sync_w);
+        nonblock(&report_r)?;
+        Ok(RunningVm {
             report: report_r,
             pidfd: child.pidfd,
-            job,
-        },
-        vsock,
-    ))
+            job: job.take().expect("job"),
+        })
+    })();
+    match result {
+        Ok(running) => Ok((running, vsock)),
+        Err(err) => {
+            if let Some(j) = job.take() {
+                let _ = j.kill();
+                let _ = j.wait_empty(Duration::from_secs(2));
+                let _ = j.remove();
+            }
+            let _ = fs::remove_dir_all(&job_dir);
+            Err(err)
+        }
+    }
 }
 
 fn open_stage2() -> Result<OwnedFd, String> {
@@ -435,11 +501,13 @@ fn write_all(fd: i32, mut buf: &[u8]) -> Result<(), String> {
 
 /// Accept exactly one connection on each vsock listener, bounded by
 /// `boot_timeout_ms` from the VMM exec (design §3.3 step 7). Returns the three
-/// accepted streams (status, stdout, stderr) as non-blocking fds.
+/// accepted streams (status, stdout, stderr) plus a write-dup of the status
+/// stream that the supervisor keeps for the host→guest TERM control byte
+/// (design §2.9), all as non-blocking fds.
 pub fn accept_vsock(
     mut vsock: VsockDir,
     boot_timeout: Duration,
-) -> Result<(OwnedFd, OwnedFd, OwnedFd), String> {
+) -> Result<(OwnedFd, OwnedFd, OwnedFd, OwnedFd), String> {
     let deadline = std::time::Instant::now() + boot_timeout;
     let accept = |listener: &mut UnixListener, label: &str| -> Result<UnixStream, String> {
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -463,6 +531,7 @@ pub fn accept_vsock(
     };
     // The order the guest connects does not matter: each port accepts once.
     let status = accept(&mut vsock.status, "status")?;
+    let term = status.try_clone().map_err(|e| e.to_string())?;
     let stdout = accept(&mut vsock.stdout, "stdout")?;
     let stderr = accept(&mut vsock.stderr, "stderr")?;
     drop(vsock);
@@ -470,6 +539,7 @@ pub fn accept_vsock(
         OwnedFd::from(status),
         OwnedFd::from(stdout),
         OwnedFd::from(stderr),
+        OwnedFd::from(term),
     ))
 }
 

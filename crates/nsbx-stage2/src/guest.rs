@@ -3,7 +3,7 @@
 //! in the guest and drops to uid 1000 for the workload.
 
 use std::ffi::CString;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, IntoRawFd};
 
 use crate::setup::Spec;
 use nsbx_sys::Error;
@@ -32,6 +32,21 @@ fn main_(spec: Spec) -> Result<(), Error> {
             std::io::Error::other("Landlock ABI is below 3"),
         ));
     }
+    // The workload cgroup needs the memory and pids controllers in this guest
+    // kernel. A missing controller is a setup failure (design §3.5 step 1).
+    check_cgroup_controllers()?;
+    // Create the collect prefixes and hand the writable mounts to uid 1000
+    // while stage 2 is still root, so a production workload can write them
+    // (design §3.5 step 1 & Test 18).
+    for prefix in &spec.collect {
+        std::fs::create_dir_all(format!("/workspace/{prefix}"))
+            .map_err(|e| Error::from_io("collect", e))?;
+    }
+    if spec.production {
+        for path in owned_paths(&spec) {
+            nsbx_sys::chown_path(&c(&path)?, 1000, 1000)?;
+        }
+    }
     // Connect the three vsock ports. The status connection carries the setup
     // record first and the exit record last; stdout/stderr are the workload's.
     let status = nsbx_sys::vsock_connect(VSOCK_CID, STATUS_PORT)?;
@@ -49,24 +64,30 @@ fn main_(spec: Spec) -> Result<(), Error> {
 
     let pid = nsbx_sys::fork_process()?;
     if pid == 0 {
-        return child(spec, programs, stdout.as_raw_fd(), stderr.as_raw_fd());
+        // The child consumes these fds via dup2 (which closes them); hand over
+        // ownership so the parent's OwnedFd wrappers do not double-close.
+        let stdout = stdout.into_raw_fd();
+        let stderr = stderr.into_raw_fd();
+        return child(spec, programs, stdout, stderr);
     }
 
-    // Init: reap the workload, then collect and report.
-    let waited = nsbx_sys::wait_child(pid).unwrap_or(nsbx_sys::ChildExit {
-        code: None,
-        signal: None,
-    });
+    // Init no longer reads the workload's output; closing these lets the host
+    // see EOF the moment the workload exits (design §3.5).
+    drop(stdout);
+    drop(stderr);
+
+    // Reap the workload, forwarding SIGTERM when the host writes control byte
+    // 0x01 on the status connection (design §2.9, §3.5 step 7).
+    let waited = wait_with_term(status.as_raw_fd(), pid);
     let _ = nsbx_sys::reap_namespace();
     let items = crate::collect::gather(&spec.collect);
-    let code = waited.code.unwrap_or(99);
-    let signal = waited.signal;
     let oom = guest_oom_kill();
     let peak = guest_memory_peak();
     let mut line = String::from("{");
-    line.push_str(&format!("\"exit\":{code},"));
-    if let Some(sig) = signal {
-        line.push_str(&format!("\"signal\":{sig},"));
+    match (waited.code, waited.signal) {
+        (_, Some(sig)) => line.push_str(&format!("\"signal\":{sig},")),
+        (Some(code), None) => line.push_str(&format!("\"exit\":{code},")),
+        (None, None) => line.push_str("\"exit\":99,"),
     }
     line.push_str(&format!("\"oom\":{oom},\"memory_peak_bytes\":{peak},"));
     line.push_str("\"artifacts\":[");
@@ -83,6 +104,7 @@ fn main_(spec: Spec) -> Result<(), Error> {
     }
     line.push_str("]}\n");
     write_all(status.as_raw_fd(), line.as_bytes())?;
+    let _ = nsbx_sys::sync_all();
     // `reboot=k` on the command line makes Firecracker exit on the reset.
     let _ = reboot();
     Ok(())
@@ -96,6 +118,9 @@ fn child(
     stdout: i32,
     stderr: i32,
 ) -> Result<(), Error> {
+    // The workload becomes a session and process-group leader so init can
+    // forward TERM to the whole group via `kill_pgid` (design §3.5 step 7).
+    let _ = nsbx_sys::setsid();
     let _ = nsbx_sys::dup2(stdout, 1);
     let _ = nsbx_sys::dup2(stderr, 2);
     // Move this process into the workload cgroup before it runs the job.
@@ -169,21 +194,93 @@ fn mount_guest(spec: &Spec) -> Result<(), Error> {
         &c("/workspace")?,
         &c(&format!("size={},mode=755", spec.storage.workspace_bytes))?,
     )?;
+    // Tmpfs mounts are hardened with nosuid+nodev always, and noexec unless the
+    // profile explicitly allows executing from the workspace (design V4).
+    flag("/workspace", !spec.workspace_exec)?;
     mkdir("/tmp")?;
     nsbx_sys::mount_tmpfs(
         &c("/tmp")?,
         &c(&format!("size={},mode=1777", spec.storage.tmp_bytes))?,
     )?;
+    flag("/tmp", true)?;
     mkdir("/dev/shm")?;
     nsbx_sys::mount_tmpfs(
         &c("/dev/shm")?,
         &c(&format!("size={},mode=1777", spec.storage.shm_bytes))?,
     )?;
+    flag("/dev/shm", true)?;
     // cgroup v2 for the guest workload cgroup. The guest kernel has the
     // memory/pids/cpu controllers built in (design §2.4).
     mkdir("/.nsbx/cg")?;
     nsbx_sys::mount_cgroup2(&c("/.nsbx/cg")?)?;
     Ok(())
+}
+
+/// Set `nosuid` + `nodev` (+ `noexec`) on an already-mounted tmpfs via
+/// `mount_setattr`. `mount_flags` always sets `nosuid`.
+fn flag(path: &str, noexec: bool) -> Result<(), Error> {
+    let fd = nsbx_sys::open_opath(&c(path)?)?;
+    nsbx_sys::mount_flags(fd.as_raw_fd(), false, true, noexec, false)
+}
+
+/// The memory and pids controllers must be available in the guest, otherwise
+/// the workload cgroup cannot bound memory or processes (design §3.5 step 1).
+fn check_cgroup_controllers() -> Result<(), Error> {
+    let controllers = std::fs::read_to_string("/.nsbx/cg/cgroup.controllers").unwrap_or_default();
+    let mut missing = Vec::new();
+    for name in ["memory", "pids"] {
+        if !controllers.split_whitespace().any(|c| c == name) {
+            missing.push(name);
+        }
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::from_io(
+            "features",
+            std::io::Error::other(format!("missing cgroup controllers: {}", missing.join(","))),
+        ))
+    }
+}
+
+/// The paths a production workload must own, in mount order. `/workspace` and
+/// each collect prefix are chowned before the workload uid takes over.
+fn owned_paths(spec: &Spec) -> Vec<String> {
+    let mut paths = vec![
+        "/workspace".to_string(),
+        "/tmp".to_string(),
+        "/dev/shm".to_string(),
+    ];
+    for prefix in &spec.collect {
+        paths.push(format!("/workspace/{prefix}"));
+    }
+    paths
+}
+
+/// Reap the workload, forwarding SIGTERM to its process group whenever the
+/// host writes control byte 0x01 on the status connection (design §2.9).
+fn wait_with_term(status_fd: i32, pid: i32) -> nsbx_sys::ChildExit {
+    loop {
+        match nsbx_sys::wait_child_nohang(pid) {
+            Ok(Some(exited)) => return exited,
+            Ok(None) => {}
+            Err(_) => {
+                return nsbx_sys::ChildExit {
+                    code: None,
+                    signal: None,
+                };
+            }
+        }
+        if nsbx_sys::poll_in(status_fd, 0).unwrap_or(false) {
+            let mut byte = [0u8; 1];
+            if let Ok(1) = nsbx_sys::read_fd(status_fd, &mut byte) {
+                if byte[0] == 0x01 {
+                    let _ = nsbx_sys::kill_pgid(pid, libc::SIGTERM);
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 fn setup_workload_cgroup(mem: u64, pids: u32) -> Result<(), Error> {

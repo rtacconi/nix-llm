@@ -172,6 +172,22 @@ pub fn wait_child(_pid: i32) -> Result<ChildExit, Error> {
     no("waitpid")
 }
 
+pub fn wait_child_nohang(_pid: i32) -> Result<Option<ChildExit>, Error> {
+    no("waitpid")
+}
+
+pub fn setsid() -> Result<(), Error> {
+    no("setsid")
+}
+
+pub fn kill_pgid(_pgid: i32, _signal: i32) -> Result<(), Error> {
+    no("kill")
+}
+
+pub fn sync_all() -> Result<(), Error> {
+    no("sync")
+}
+
 pub fn reboot_restart() -> Result<(), Error> {
     no("reboot")
 }

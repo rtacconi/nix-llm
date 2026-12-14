@@ -70,6 +70,19 @@ def create_app(jobs: JobManager, auth: TokenAuth, policy: Policy) -> Starlette:
             denial = json.loads(e.args[0])
             message = f"{denial['field']}: {denial['hint']}"
             return JSONResponse({"error": {"category": "policy", "message": message, **denial}}, status_code=422)
+        # A microVM profile is only "implemented" when the supervisor reported
+        # the backend on; otherwise submission is refused here (design §2.7).
+        env = json.loads(policy.environment(req.profile))
+        if env.get("implemented", {}).get("microvm"):
+            microvm_on = bool(jobs.features.get("microvm")) if jobs.connected else False
+            if not microvm_on:
+                return _problem(
+                    422,
+                    "unsupported_feature",
+                    "the microvm backend is not enabled on this supervisor",
+                    field="backend",
+                    requested="microvm",
+                )
         if not jobs.connected:
             return _problem(503, "supervisor_unavailable", "the sandbox supervisor is not connected", retryable=True)
         try:

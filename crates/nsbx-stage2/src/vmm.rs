@@ -4,7 +4,7 @@
 //! pidfd and cgroup.
 
 use std::ffi::CString;
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::{AsFd, AsRawFd, IntoRawFd};
 
 use nsbx_sys::Error;
 
@@ -49,36 +49,31 @@ fn main_(spec: VmSpec, id: &str) -> Result<(), Error> {
         }
         bind(path, &format!("{ROOT}{path}"), true, true, false)?;
     }
-    bind(&spec.kernel, &format!("{ROOT}/vmlinux"), true, true, false)?;
+    bind(&spec.kernel, &format!("{ROOT}/vmlinux"), true, true, true)?;
     bind(
         &spec.image,
         &format!("{ROOT}/image.erofs"),
         true,
         true,
-        false,
+        true,
     )?;
-    bind(&spec.vm_dir, &format!("{ROOT}/vm"), false, true, false)?;
-    bind(
-        &format!("{}/spec", spec.vm_dir),
-        &format!("{ROOT}/spec"),
-        true,
-        true,
-        false,
-    )?;
-    bind(
-        &format!("{}/fc.json", spec.vm_dir),
-        &format!("{ROOT}/fc.json"),
-        true,
-        true,
-        false,
-    )?;
-    bind(
-        &format!("{}/vmm-seccomp.bin", spec.vm_dir),
-        &format!("{ROOT}/vmm-seccomp.bin"),
-        true,
-        true,
-        false,
-    )?;
+    // The VMM needs /vm writable only to create/connect its vsock sockets; the
+    // sealed inputs must not be writable through it, so shadow-bind them
+    // read-only over the same inodes inside /vm.
+    bind(&spec.vm_dir, &format!("{ROOT}/vm"), false, true, true)?;
+    for name in ["spec", "fc.json", "vmm-seccomp.bin"] {
+        bind(
+            &format!("{}/{}", spec.vm_dir, name),
+            &format!("{ROOT}/{}", name),
+            true,
+            true,
+            true,
+        )?;
+        bind_existing(
+            &format!("{}/{}", spec.vm_dir, name),
+            &format!("{ROOT}/vm/{}", name),
+        )?;
+    }
     // /dev: only kvm (rw) and null.
     std::fs::create_dir_all(format!("{ROOT}/dev")).map_err(|e| Error::from_io("dev", e))?;
     bind("/dev/kvm", &format!("{ROOT}/dev/kvm"), false, false, false)?;
@@ -92,10 +87,18 @@ fn main_(spec: VmSpec, id: &str) -> Result<(), Error> {
     nsbx_sys::chdir(&c(ROOT)?)?;
     nsbx_sys::pivot_root_detach()?;
     nsbx_sys::chdir(c"/")?;
+    // Remount the new root read-only so the VMM cannot write '/'. Scoped so the
+    // O_PATH fd is dropped (and its number released) before close_range below.
+    {
+        let root = nsbx_sys::open_opath(c"/")?;
+        nsbx_sys::mount_flags(root.as_raw_fd(), true, true, false, false)?;
+    }
     // stdout/stderr go to /dev/null; the warden reads only the vsock sockets.
+    // `dup2` closes its `from` fd, so hand it ownership via `into_raw_fd`.
     let null = nsbx_sys::open_rw(c"/dev/null")?;
-    let _ = nsbx_sys::dup2(null.as_raw_fd(), 1);
-    let _ = nsbx_sys::dup2(null.as_raw_fd(), 2);
+    let _ = nsbx_sys::dup2(null.into_raw_fd(), 1);
+    let null2 = nsbx_sys::open_rw(c"/dev/null")?;
+    let _ = nsbx_sys::dup2(null2.into_raw_fd(), 2);
 
     // Confine, then exec the VMM. In production the process becomes namespace
     // uid 1000; in dev mode it stays uid 0 with every capability cleared.
@@ -108,6 +111,10 @@ fn main_(spec: VmSpec, id: &str) -> Result<(), Error> {
     }
     nsbx_sys::set_no_new_privs()?;
     apply_landlock(&spec)?;
+    // Do not leak the supervisor's report pipe (fd 3) or the spec/sync fds (4, 5)
+    // into the VMM (design §3.3 & Test 24). Close them before installing the
+    // seccomp filter, which does not allow `close_range` itself.
+    nsbx_sys::close_range(3, u32::MAX)?;
     let programs = nsbx_policy::bpf::decode(&vmm_seccomp)
         .map_err(|e| Error::from_io("vmm-seccomp", std::io::Error::other(e)))?;
     for prog in &programs {
@@ -169,8 +176,7 @@ fn apply_landlock(spec: &VmSpec) -> Result<(), Error> {
         .map_err(|e| fail(&e))?
         .create()
         .map_err(|e| fail(&e))?;
-    let read_exec = AccessFs::ReadFile | AccessFs::ReadDir | AccessFs::Execute;
-    let read_only = AccessFs::ReadFile | AccessFs::ReadDir;
+    let read_only = AccessFs::ReadFile;
     let device = AccessFs::ReadFile | AccessFs::WriteFile;
     let vm = AccessFs::ReadFile
         | AccessFs::ReadDir
@@ -183,7 +189,14 @@ fn apply_landlock(spec: &VmSpec) -> Result<(), Error> {
         | AccessFs::Refer
         | AccessFs::Truncate;
     for path in &spec.closure {
-        ruleset = add_rule(ruleset, path, read_exec)?;
+        // A closure entry may be a regular file (e.g. a `writeScript` VMM
+        // probe) or a directory. `ReadDir` is directory-only, so grant it only
+        // for directories; files get read + execute.
+        let access = match std::fs::metadata(path) {
+            Ok(meta) if meta.is_dir() => AccessFs::ReadFile | AccessFs::ReadDir | AccessFs::Execute,
+            _ => AccessFs::ReadFile | AccessFs::Execute,
+        };
+        ruleset = add_rule(ruleset, path, access)?;
     }
     for path in [
         "/vmlinux",
@@ -233,6 +246,13 @@ fn bind(src: &str, dest: &str, readonly: bool, nodev: bool, noexec: bool) -> Res
     }
     let dest_fd = nsbx_sys::open_opath(&c(dest)?)?;
     nsbx_sys::bind_with(&c(src)?, dest_fd.as_fd(), readonly, nodev, noexec)
+}
+
+/// Bind an existing file read-only without creating or truncating the
+/// destination (it already exists through a parent bind).
+fn bind_existing(src: &str, dest: &str) -> Result<(), Error> {
+    let dest_fd = nsbx_sys::open_opath(&c(dest)?)?;
+    nsbx_sys::bind_with(&c(src)?, dest_fd.as_fd(), true, true, true)
 }
 
 fn read_spec() -> Result<VmSpec, String> {

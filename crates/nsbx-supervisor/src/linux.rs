@@ -44,6 +44,18 @@ pub fn run() -> Result<(), String> {
     let cfg = parse(std::env::args().skip(1))?;
     let gaps = sysctl_gaps();
     if cfg.check {
+        // `--check --microvm` also runs the §3.2 host checks (vm-dir and KVM)
+        // and refuses to succeed when either fails, even in dev mode.
+        if cfg.microvm {
+            let vm_dir = cfg.vm_dir.clone().ok_or("--microvm needs --vm-dir")?;
+            let vcpus_max = cfg.vcpus_max.ok_or("--microvm needs --vcpus-max")?;
+            let host = crate::vm::Host {
+                vm_dir,
+                vcpus_max,
+                vmm_seccomp: Vec::new(),
+            };
+            crate::vm::check_host(&host)?;
+        }
         return finish_check(&gaps, cfg.strict);
     }
     if cfg.strict && !gaps.is_empty() {
@@ -213,6 +225,14 @@ fn release(job: Live) {
     }
 }
 
+/// Send the host→guest TERM control byte 0x01 on the status connection. Guest
+/// PID 1 forwards SIGTERM to the workload's process group (design §2.9).
+fn send_term_byte(job: &Live) {
+    if let Some(term) = &job.vm_term {
+        let _ = nsbx_sys::write_fd(term.as_raw_fd(), &[0x01]);
+    }
+}
+
 fn serve_loop(stream: &UnixStream, host: &Host<'_>, live: &mut Option<Live>) -> Result<(), String> {
     let fd = stream.as_raw_fd();
     let mut buf = Vec::new();
@@ -344,7 +364,13 @@ fn serve_loop(stream: &UnixStream, host: &Host<'_>, live: &mut Option<Live>) -> 
                         job.cancel = Some(
                             Instant::now() + Duration::from_millis(u64::from(cancel.grace_ms)),
                         );
-                        let _ = nsbx_sys::pidfd_send_signal(job.box_.pidfd.as_fd(), 15);
+                        if job.vm {
+                            // The guest forwards SIGTERM to the workload's process
+                            // group on control byte 0x01 (design §2.9).
+                            send_term_byte(job);
+                        } else {
+                            let _ = nsbx_sys::pidfd_send_signal(job.box_.pidfd.as_fd(), 15);
+                        }
                     }
                 }
                 FrameType::Ping => send_raw_type(fd, FrameType::Pong, &payload)?,
@@ -389,6 +415,7 @@ struct Live {
     vm_setup_failed: Option<String>,
     vm_exit: Option<String>,
     vm_cleanup: Option<(PathBuf, String)>,
+    vm_term: Option<std::os::fd::OwnedFd>,
 }
 
 struct Host<'a> {
@@ -461,15 +488,18 @@ fn start_job(fd: i32, submit: &Submit, host: &Host<'_>) -> Result<Live, String> 
         reject(fd, submit, "unsupported_feature", "network", "egress-proxy")?;
         return Err("egress proxy is not implemented".into());
     }
-    let given = runtimes
-        .get(profile_name)
-        .ok_or_else(|| format!("no --runtime for {profile_name}"))?;
-    let tied = tie_runtime(given, profile_name, profile, seccomp, etc)?;
+    // Default-off (V1 / Test 3): a microVM profile is refused before any
+    // --runtime lookup or tie_runtime, so the submission gets
+    // Rejected{unsupported_feature, field: backend}, not a "no --runtime" drop.
     if profile.backend == Backend::Microvm {
         let Some(vm_host) = vm else {
             reject(fd, submit, "unsupported_feature", "backend", "microvm")?;
             return Err("microvm backend is not enabled".into());
         };
+        let given = runtimes
+            .get(profile_name)
+            .ok_or_else(|| format!("no --runtime for {profile_name}"))?;
+        let tied = tie_runtime(given, profile_name, profile, seccomp, etc)?;
         return start_microvm_job(
             fd,
             submit,
@@ -481,6 +511,10 @@ fn start_job(fd: i32, submit: &Submit, host: &Host<'_>) -> Result<Live, String> 
             &tied,
         );
     }
+    let given = runtimes
+        .get(profile_name)
+        .ok_or_else(|| format!("no --runtime for {profile_name}"))?;
+    let tied = tie_runtime(given, profile_name, profile, seccomp, etc)?;
     let runtime = tied.env.to_str().ok_or("runtime path is not utf-8")?;
     let argv0 = effective["argv"]
         .as_array()
@@ -630,6 +664,7 @@ fn start_job(fd: i32, submit: &Submit, host: &Host<'_>) -> Result<Live, String> 
         vm_setup_failed: None,
         vm_exit: None,
         vm_cleanup: None,
+        vm_term: None,
     })
 }
 
@@ -744,15 +779,28 @@ fn start_microvm_job(
         vm_cfg.vcpus,
         memory,
         vm_cfg.vmm_overhead_bytes,
-        pids.max(1),
+        // Host VMM cgroup pids.max is fixed at 64 (design §3.3 step 2); the
+        // workload's narrowed pids bound only the guest workload cgroup.
+        64,
         cpu,
         map,
         idmap_sock,
         &vm_host.vmm_seccomp,
         !dev_mode(),
     )?;
-    let (status, stdout, stderr) =
-        crate::vm::accept_vsock(vsock, Duration::from_millis(vm_cfg.boot_timeout_ms))?;
+    let (status, stdout, stderr, status_term) =
+        match crate::vm::accept_vsock(vsock, Duration::from_millis(vm_cfg.boot_timeout_ms)) {
+            Ok(streams) => streams,
+            Err(err) => {
+                // The guest never connected: kill the VMM, drop the cgroup and
+                // remove the per-job directory instead of leaking them.
+                let _ = running.job.kill();
+                let _ = running.job.wait_empty(Duration::from_secs(2));
+                let _ = running.job.remove();
+                crate::vm::remove_job_dir(&vm_host.vm_dir, &id);
+                return Err(err);
+            }
+        };
     let warden = match crate::warden::spawn(stdout, stderr, status, output_cap, true) {
         Ok(warden) => warden,
         Err(err) => {
@@ -805,13 +853,21 @@ fn start_microvm_job(
         vm_setup_failed: None,
         vm_exit: None,
         vm_cleanup: Some((vm_host.vm_dir.clone(), id)),
+        vm_term: Some(status_term),
     })
 }
 
 fn pump(sock: i32, job: &mut Live) -> Result<(), String> {
-    if Instant::now() >= job.wall_at {
+    if Instant::now() >= job.wall_at && !job.wall_hit {
         job.wall_hit = true;
-        let _ = job.box_.job.kill();
+        if job.vm {
+            // Send the TERM byte, then give the guest a grace period before the
+            // hard cgroup kill (design §3.6 wall row).
+            send_term_byte(job);
+            job.cancel = Some(Instant::now() + Duration::from_secs(2));
+        } else {
+            let _ = job.box_.job.kill();
+        }
     }
     if let Some(deadline) = job.cancel
         && Instant::now() >= deadline
@@ -924,7 +980,7 @@ fn process_vm_status(sock: i32, job: &mut Live) -> Result<(), String> {
             }
             continue;
         }
-        if value.get("exit").is_some() {
+        if value.get("exit").is_some() || value.get("signal").is_some() {
             job.vm_exit = Some(line.to_string());
         }
     }
@@ -1001,6 +1057,7 @@ fn finish(sock: i32, job: &mut Live) -> Result<(), String> {
     let failure = setup_failure(&report);
     let oom_kills = job.box_.job.oom_kills().unwrap_or(0);
     let memory_peak = job.box_.job.memory_peak().unwrap_or(0);
+    let (cpu_user_us, cpu_sys_us) = job.box_.job.cpu_usage().unwrap_or((0, 0));
     let produced = job.stdout_bytes.saturating_add(job.stderr_bytes);
     let capped = job.output_cap > 0 && produced >= job.output_cap;
     let (reason, exit_code) = termination(
@@ -1018,8 +1075,8 @@ fn finish(sock: i32, job: &mut Live) -> Result<(), String> {
         exit_code,
         signal: None,
         wall_ms: u64::try_from(job.started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        cpu_user_us: 0,
-        cpu_sys_us: 0,
+        cpu_user_us,
+        cpu_sys_us,
         memory_peak_bytes: memory_peak,
         oom_kills,
         pids_limit_hits: 0,
@@ -1088,6 +1145,8 @@ fn finish_vm(sock: i32, job: &mut Live, _vmm_exit: Option<i32>) -> Result<(), St
         (TerminationReason::OutputLimit, None, None)
     } else if signal == Some(SIGSYS) {
         (TerminationReason::SeccompKill, None, None)
+    } else if signal.is_some() {
+        (TerminationReason::Signaled, None, None)
     } else if let Some(code) = exit_code {
         (TerminationReason::Exited, None, Some(code))
     } else {
@@ -1099,6 +1158,7 @@ fn finish_vm(sock: i32, job: &mut Live, _vmm_exit: Option<i32>) -> Result<(), St
     } else {
         host_peak
     };
+    let (cpu_user_us, cpu_sys_us) = job.box_.job.cpu_usage().unwrap_or((0, 0));
     let result = ResultV1 {
         job_id: job.id.parse().map_err(|_| "job id".to_string())?,
         reason,
@@ -1106,8 +1166,8 @@ fn finish_vm(sock: i32, job: &mut Live, _vmm_exit: Option<i32>) -> Result<(), St
         exit_code: code,
         signal,
         wall_ms: u64::try_from(job.started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        cpu_user_us: 0,
-        cpu_sys_us: 0,
+        cpu_user_us,
+        cpu_sys_us,
         memory_peak_bytes: memory_peak,
         oom_kills,
         pids_limit_hits: 0,
@@ -1224,6 +1284,7 @@ fn tie_runtime(
     let vm = match (profile.backend, doc.vm.as_ref()) {
         (nsbx_policy::profile::Backend::Microvm, Some(vm)) => {
             nsbx_policy::document::check_vm(vm)?;
+            nsbx_policy::document::check_vm_files(vm)?;
             Some(vm.clone())
         }
         (nsbx_policy::profile::Backend::Microvm, None) => {

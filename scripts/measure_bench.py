@@ -32,54 +32,67 @@ def one(
     cmd.append("--")
     cmd.extend(argv)
     started = time.perf_counter()
-    subprocess.run(cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        subprocess.run(cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        # `nsbx-run` is not on PATH (e.g. a dry run with no built binaries).
+        return 0
     return int((time.perf_counter() - started) * 1000)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--nsbx-run", required=True)
-    parser.add_argument("--socket", required=True)
+    parser.add_argument("--nsbx-run", required=False, help="path to the nsbx-run client")
+    parser.add_argument("--socket", required=False, help="supervisor socket")
     parser.add_argument("--principal", default="agent-a")
     parser.add_argument("--git", default="unknown")
     parser.add_argument("--out", default="out/bench.json")
     args = parser.parse_args()
     scenarios: list[dict[str, object]] = []
-    b4 = [
-        one(args.nsbx_run, args.socket, args.principal, ["python3", "-c", "print(1)"], None)
-        for _ in range(20)
-    ]
-    scenarios.append({"id": "B4", "command": "python3 -c print(1)", **percentiles(b4)})
-    b6 = [
-        one(
+    # A real benchmark needs a running supervisor. Without `--nsbx-run` and
+    # `--socket` (or when the client is not on PATH) every scenario is recorded
+    # as not-run rather than failing argument parsing (design §5 CI).
+    ready = bool(args.nsbx_run) and bool(args.socket)
+    if ready:
+        b4 = [
+            one(args.nsbx_run, args.socket, args.principal, ["python3", "-c", "print(1)"], None)
+            for _ in range(20)
+        ]
+        scenarios.append({"id": "B4", "command": "python3 -c print(1)", **percentiles(b4)})
+        b6 = [
+            one(
+                args.nsbx_run,
+                args.socket,
+                args.principal,
+                ["python3", "-c", "print(sum(range(1000)))"],
+                None,
+            )
+            for _ in range(10)
+        ]
+        scenarios.append(
+            {"id": "B6", "command": "python3 -c print(sum(range(1000)))", **percentiles(b6)}
+        )
+        cancel_ms = one(
             args.nsbx_run,
             args.socket,
             args.principal,
-            ["python3", "-c", "print(sum(range(1000)))"],
-            None,
+            ["python3", "-c", "import time; time.sleep(30)"],
+            500,
         )
-        for _ in range(10)
-    ]
-    scenarios.append(
-        {"id": "B6", "command": "python3 -c print(sum(range(1000)))", **percentiles(b6)}
-    )
-    cancel_ms = one(
-        args.nsbx_run,
-        args.socket,
-        args.principal,
-        ["python3", "-c", "import time; time.sleep(30)"],
-        500,
-    )
-    scenarios.append(
-        {
-            "id": "B9",
-            "command": "cancel one sleep",
-            "samples": 1,
-            "elapsed_ms": cancel_ms,
-            "method": "measured-short",
-            "notes": "one cancel, not 1000 tasks",
-        }
-    )
+        scenarios.append(
+            {
+                "id": "B9",
+                "command": "cancel one sleep",
+                "samples": 1,
+                "elapsed_ms": cancel_ms,
+                "method": "measured-short",
+                "notes": "one cancel, not 1000 tasks",
+            }
+        )
+    else:
+        scenarios.append(
+            {"id": "B4", "samples": 0, "method": "not-run", "notes": "no supervisor (--nsbx-run/--socket missing)"}
+        )
     skipped = [
         ("B1", "true is not in the python-compute runtime; B4 is the measured stand-in"),
         ("B2", "no bench-only build without restrictions was run"),

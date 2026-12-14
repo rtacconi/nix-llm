@@ -26,7 +26,7 @@ jobs:
         run: nix build .#checks.x86_64-linux.microvm --no-link
       - name: Record B1, B4, B10 benchmarks
         run: |
-          python3 scripts/measure_bench.py > benchmarks.json
+          python3 scripts/measure_bench.py --nsbx-run nsbx-run --socket /run/nsbx-bench.sock --out benchmarks.json
       - name: Upload benchmark JSON
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

@@ -262,22 +262,80 @@ pub fn wait_child(pid: i32) -> Result<ChildExit, crate::Error> {
     if rc < 0 {
         return Err(crate::Error::last("waitpid"));
     }
+    Ok(decode_status(status))
+}
+
+/// Non-blocking `waitpid`. Returns `Ok(None)` when the child has not exited
+/// yet, so an init can poll a control fd between waits (design §3.5 step 7).
+pub fn wait_child_nohang(pid: i32) -> Result<Option<ChildExit>, crate::Error> {
+    let mut status = 0;
+    // SAFETY: `pid` is a child of this process and `status` is a writable int.
+    let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+    if rc < 0 {
+        return Err(crate::Error::last("waitpid"));
+    }
+    if rc == 0 {
+        return Ok(None);
+    }
+    Ok(Some(decode_status(status)))
+}
+
+fn decode_status(status: libc::c_int) -> ChildExit {
     if libc::WIFEXITED(status) {
-        Ok(ChildExit {
+        ChildExit {
             code: Some(libc::WEXITSTATUS(status)),
             signal: None,
-        })
+        }
     } else if libc::WIFSIGNALED(status) {
-        Ok(ChildExit {
+        ChildExit {
             code: None,
             signal: Some(libc::WTERMSIG(status)),
-        })
+        }
     } else {
-        Ok(ChildExit {
+        ChildExit {
             code: None,
             signal: None,
-        })
+        }
     }
+}
+
+/// `setsid()`: make the caller a session and process-group leader, so init can
+/// later signal the whole workload process group with `kill_pgid`.
+pub fn setsid() -> Result<(), crate::Error> {
+    // SAFETY: setsid takes no arguments and only affects the calling process.
+    let rc = unsafe { libc::setsid() };
+    if rc < 0 {
+        Err(crate::Error::last("setsid"))
+    } else {
+        Ok(())
+    }
+}
+
+/// `kill(-pgid, signal)`: signal an entire process group. `ESRCH` means the
+/// group is already gone, which is not an error for a reap loop.
+pub fn kill_pgid(pgid: i32, signal: i32) -> Result<(), crate::Error> {
+    // SAFETY: a negative pid names a process group; the signal number is a
+    // caller-chosen constant. This only signals processes in the caller's pid
+    // namespace.
+    let rc = unsafe { libc::kill(-pgid, signal) };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            Ok(())
+        } else {
+            Err(crate::Error::from_io("kill", err))
+        }
+    } else {
+        Ok(())
+    }
+}
+
+/// Flush dirty data to stable storage before a guest reset, so collected
+/// artefacts are durable (design §3.5 step 9).
+pub fn sync_all() -> Result<(), crate::Error> {
+    // SAFETY: sync takes no arguments and has no side effect beyond flushing.
+    unsafe { libc::sync() };
+    Ok(())
 }
 
 #[cfg(test)]

@@ -365,6 +365,7 @@ dependencies = [
  "nsbx-proto",
  "nsbx-sys",
  "seccompiler",
+ "serde_json",
 ]
 
 [[package]]

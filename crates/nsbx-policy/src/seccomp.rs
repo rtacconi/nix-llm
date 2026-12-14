@@ -325,9 +325,16 @@ fn check_rule(profile: &str, r: &AllowRule) -> Result<(), SeccompError> {
     if let Some((_, want)) = MUST_CONSTRAIN.iter().find(|(s, _)| *s == r.name) {
         // `ioctl` and `prctl` have a second, VMM-only constraint (design §2.3,
         // experiment E14): the safe set plus KVM requests / `NO_NEW_PRIVS`.
-        let ok = r.constraint == Some(*want)
-            || (*want == Constraint::IoctlSafeSet && r.constraint == Some(Constraint::IoctlKvm))
-            || (*want == Constraint::PrctlSafeSet && r.constraint == Some(Constraint::PrctlVmm));
+        // The VMM-only alternatives are accepted only for the `vmm` profile.
+        let ok = if r.constraint == Some(*want) {
+            true
+        } else if profile == "vmm" {
+            (*want == Constraint::IoctlSafeSet && r.constraint == Some(Constraint::IoctlKvm))
+                || (*want == Constraint::PrctlSafeSet
+                    && r.constraint == Some(Constraint::PrctlVmm))
+        } else {
+            false
+        };
         if !ok {
             let (profile, syscall) = e(&r.name);
             return Err(SeccompError::MissingConstraint {

@@ -22,7 +22,7 @@ pub use mount::{
 };
 pub use notify::Watch;
 pub use process::{
-    ChildExit, FilterInsn, apply_seccomp_filter, die_by_seccomp, fork_process, pidfd_open,
-    pidfd_pid, pidfd_send_signal, reap_namespace, reboot_restart, set_no_new_privs, wait_child,
-    wait_pidfd,
+    ChildExit, FilterInsn, apply_seccomp_filter, die_by_seccomp, fork_process, kill_pgid,
+    pidfd_open, pidfd_pid, pidfd_send_signal, reap_namespace, reboot_restart, set_no_new_privs,
+    setsid, sync_all, wait_child, wait_child_nohang, wait_pidfd,
 };

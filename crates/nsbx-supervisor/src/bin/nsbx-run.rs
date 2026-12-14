@@ -20,6 +20,7 @@ fn run() -> Result<(), String> {
     let mut socket = None;
     let mut principal = None;
     let mut cancel_after = None;
+    let mut profile = None;
     let mut argv = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -31,6 +32,10 @@ fn run() -> Result<(), String> {
             "--principal" => {
                 i += 1;
                 principal = Some(args.get(i).cloned().ok_or("missing --principal value")?);
+            }
+            "--profile" => {
+                i += 1;
+                profile = Some(args.get(i).cloned().ok_or("missing --profile value")?);
             }
             "--cancel-after" => {
                 i += 1;
@@ -76,7 +81,7 @@ fn run() -> Result<(), String> {
         }
     }
     let request = serde_json::json!({
-        "profile": "python-compute",
+        "profile": profile.as_deref().unwrap_or("python-compute"),
         "argv": argv,
     });
     let submit = Submit {

@@ -177,6 +177,12 @@ impl Layout {
         let entries = std::fs::read_dir(&self.jobs_path).map_err(|e| Error::io("readdir", e))?;
         for ent in entries {
             let ent = ent.map_err(|e| Error::io("readdir", e))?;
+            // cgroup2 control files (cgroup.events, cgroup.procs, memory.max,
+            // …) live directly in `jobs/`; only reap subdirectories.
+            let ty = ent.file_type().map_err(|e| Error::io("readdir", e))?;
+            if !ty.is_dir() {
+                continue;
+            }
             let Some(name) = ent.file_name().to_str().map(str::to_string) else {
                 continue;
             };
@@ -289,6 +295,25 @@ impl Job {
         trimmed
             .parse()
             .map_err(|_| Error::Message(format!("bad memory.peak {text}")))
+    }
+
+    /// `(user_us, system_us)` from `cpu.stat`. Returns zeros when the cpu
+    /// controller is not enabled in this subtree (design §3.6).
+    pub fn cpu_usage(&self) -> Result<(u64, u64), Error> {
+        let text = match read_at(&self.dir, "cpu.stat") {
+            Ok(text) => text,
+            Err(_) => return Ok((0, 0)),
+        };
+        let mut user = 0u64;
+        let mut system = 0u64;
+        for line in text.lines() {
+            if let Some(v) = line.strip_prefix("user_usec ") {
+                user = v.trim().parse().unwrap_or(0);
+            } else if let Some(v) = line.strip_prefix("system_usec ") {
+                system = v.trim().parse().unwrap_or(0);
+            }
+        }
+        Ok((user, system))
     }
 
     /// Wait until `cgroup.events` says `populated 0`.

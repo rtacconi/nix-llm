@@ -132,6 +132,12 @@ fn write_policy(
     // supplied by mkRuntime when it builds the guest artefacts (design §2.3).
     let vm = match vm_json {
         Some(path) => {
+            if profile.backend != nsbx_policy::profile::Backend::Microvm {
+                return Err(
+                    "a namespace profile must not have --vm-json (the vm object is microVM-only)"
+                        .into(),
+                );
+            }
             let body = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
             let parsed: nsbx_policy::document::VmPolicy =
                 serde_json::from_str(&body).map_err(|e| e.to_string())?;

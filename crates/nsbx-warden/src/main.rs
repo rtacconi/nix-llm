@@ -71,36 +71,51 @@ mod linux {
 
     /// MicroVM mode: forward stdout/stderr and, interleaved with them, every
     /// complete newline-delimited status record as it arrives (the guest's
-    /// setup record first, the exit record last).
+    /// setup record first, the exit record last). Status records are validated
+    /// before forwarding (TB4): malformed JSON, a second exit record, or any
+    /// record after exit is rejected.
     fn forward_vm(mut left: u64) -> Result<(), String> {
         let mut out_open = true;
         let mut err_open = true;
         let mut status_open = true;
+        let mut exited = false;
         let mut buf: Vec<u8> = Vec::new();
         while out_open || err_open || status_open {
-            if out_open && nsbx_sys::poll_in(STDOUT_IN, 0).map_err(|e| e.to_string())? {
-                out_open = copy(STDOUT_IN, STDOUT_OUT, &mut left)?;
+            if left > 0 {
+                if out_open && nsbx_sys::poll_in(STDOUT_IN, 0).map_err(|e| e.to_string())? {
+                    out_open = copy(STDOUT_IN, STDOUT_OUT, &mut left)?;
+                }
+                if err_open && nsbx_sys::poll_in(STDERR_IN, 0).map_err(|e| e.to_string())? {
+                    err_open = copy(STDERR_IN, STDERR_OUT, &mut left)?;
+                }
             }
-            if err_open && nsbx_sys::poll_in(STDERR_IN, 0).map_err(|e| e.to_string())? {
-                err_open = copy(STDERR_IN, STDERR_OUT, &mut left)?;
+            // On the output cap, close the output pipes so the supervisor sees
+            // EOF and can trigger output_limit (design §3.6, Test 30).
+            if left == 0 {
+                if out_open {
+                    let _ = nsbx_sys::close_fd(STDOUT_OUT);
+                    out_open = false;
+                }
+                if err_open {
+                    let _ = nsbx_sys::close_fd(STDERR_OUT);
+                    err_open = false;
+                }
             }
             if status_open && nsbx_sys::poll_in(STATUS_IN, 0).map_err(|e| e.to_string())? {
-                status_open = forward_lines(STATUS_IN, STATUS_OUT, &mut buf)?;
+                status_open = forward_lines(STATUS_IN, STATUS_OUT, &mut buf, &mut exited)?;
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         Ok(())
     }
 
-    fn forward_lines(from: i32, to: i32, buf: &mut Vec<u8>) -> Result<bool, String> {
+    fn forward_lines(from: i32, to: i32, buf: &mut Vec<u8>, exited: &mut bool) -> Result<bool, String> {
         let mut chunk = [0u8; 4096];
         match nsbx_sys::read_fd(from, &mut chunk) {
             Ok(0) => {
                 // EOF: flush any trailing bytes as a final line.
                 if !buf.is_empty() {
-                    write_all(to, buf)?;
-                    write_all(to, b"\n")?;
-                    buf.clear();
+                    flush_line(to, buf, exited)?;
                 }
                 return Ok(false);
             }
@@ -120,9 +135,31 @@ mod linux {
         }
         while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = buf.drain(..=pos).collect();
-            write_all(to, &line)?;
+            flush_line(to, &line, exited)?;
         }
         Ok(true)
+    }
+
+    /// Validate one newline-terminated status line and, when valid, forward it.
+    /// TB4 (design §2.9): only the warden parses untrusted guest bytes.
+    fn flush_line(to: i32, line: &[u8], exited: &mut bool) -> Result<(), String> {
+        let text = std::str::from_utf8(line)
+            .map_err(|_| "status record is not utf-8".to_string())?
+            .trim();
+        let value: serde_json::Value = serde_json::from_str(text)
+            .map_err(|_| "malformed status record".to_string())?;
+        let is_setup = value.get("setup").is_some();
+        let is_exit = value.get("exit").is_some() || value.get("signal").is_some();
+        if !is_setup && !is_exit {
+            return Err("status record is neither setup nor exit".into());
+        }
+        if *exited {
+            return Err("status record after exit".into());
+        }
+        if is_exit {
+            *exited = true;
+        }
+        write_all(to, line)
     }
 
     fn take_status() -> Result<(), String> {
@@ -256,6 +293,7 @@ mod linux {
             libc::SYS_getrandom,
             libc::SYS_restart_syscall,
             libc::SYS_nanosleep,
+            libc::SYS_clock_nanosleep,
             libc::SYS_getpid,
             libc::SYS_fcntl,
             libc::SYS_lseek,

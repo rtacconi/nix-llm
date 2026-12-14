@@ -92,10 +92,34 @@ in
       ];
       boot.kernelModules = [ "kvm-intel" "kvm-amd" ];
       # /dev/kvm stays at the systemd default (0666, group kvm) so the jailed
-      # VMM, which runs as the slot's mapped uid, can open it (design Q2).
+      # VMM, which runs as the slot's mapped uid, can open it (design Q2). The
+      # rule is pinned here and nothing else may change it; NixOS concatenates
+      # udev rules so the last matching rule wins, and this module owns kvm.
       services.udev.extraRules = ''
         KERNEL=="kvm", GROUP="kvm", MODE="0666"
       '';
+      systemd.services.nsbx-supervisor = lib.mkIf (cfg.package != null) {
+        description = "NixSandbox microVM supervisor";
+        after = [ "nsbx-idmap.socket" ];
+        requires = [ "nsbx-idmap.socket" ];
+        serviceConfig = {
+          ExecStart = [
+            "${cfg.package}/bin/nsbx-supervisor"
+            "--microvm"
+            "--vm-dir"
+            (toString cfg.microvm.vmDir)
+            "--vcpus-max"
+            (toString cfg.microvm.vcpusMax)
+          ];
+          # systemd creates and, on stop, removes the per-job vm-dir (design §2.8).
+          RuntimeDirectory = "nsbx/vm";
+          RuntimeDirectoryMode = "0700";
+          User = "nsbx";
+          Group = "nsbx";
+          KillMode = "control-group";
+          NoNewPrivileges = true;
+        };
+      };
     })
   ];
 }

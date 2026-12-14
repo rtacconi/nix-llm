@@ -116,6 +116,39 @@ pub fn check_vm(vm: &VmPolicy) -> Result<(), String> {
     Ok(())
 }
 
+/// Hash the co-built artefacts on disk and check the VMM binary is executable.
+/// `policy.json`'s hashes pin the store contents; a mutated kernel or image must
+/// be caught before any job runs (V5, Tests 9 & 15).
+pub fn check_vm_files(vm: &VmPolicy) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use sha2::{Digest, Sha256};
+
+    // The VMM binary must exist and be executable.
+    let vmm = Path::new(&vm.vmm);
+    let meta = std::fs::metadata(vmm).map_err(|e| format!("vm.vmm {}: {e}", vm.vmm))?;
+    if !meta.is_file() {
+        return Err(format!("vm.vmm {} is not a regular file", vm.vmm));
+    }
+    if meta.permissions().mode() & 0o111 == 0 {
+        return Err(format!("vm.vmm {} is not executable", vm.vmm));
+    }
+    for (what, path, want) in [
+        ("kernel_sha256", &vm.kernel, &vm.kernel_sha256),
+        ("image_sha256", &vm.image, &vm.image_sha256),
+    ] {
+        let data = std::fs::read(path).map_err(|e| format!("{what}: cannot read {path}: {e}"))?;
+        let digest = Sha256::digest(&data);
+        let got: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        if got != *want {
+            return Err(format!(
+                "{what} does not match {path} (computed {got})"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Digest of the closure paths plus the rights generation. Sorting makes the
 /// order of `closureInfo` irrelevant.
 pub fn landlock_digest(paths: &[String]) -> u64 {
