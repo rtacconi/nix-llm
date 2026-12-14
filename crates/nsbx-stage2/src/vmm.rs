@@ -178,6 +178,14 @@ fn apply_landlock(spec: &VmSpec) -> Result<(), Error> {
         .map_err(|e| fail(&e))?;
     let read_only = AccessFs::ReadFile;
     let device = AccessFs::ReadFile | AccessFs::WriteFile;
+    // Firecracker drives the guest with ioctl(KVM_*) on /dev/kvm. Landlock ABI
+    // v5+ (Linux 6.10+) adds `AccessFs::IoctlDev`; without it every ioctl on a
+    // device file is denied with EACCES, which aborts the boot at
+    // `KVM_GET_API_VERSION` (design §3.3 step 5).
+    let mut kvm = device;
+    if abi >= ABI::V5 {
+        kvm |= AccessFs::IoctlDev;
+    }
     let vm = AccessFs::ReadFile
         | AccessFs::ReadDir
         | AccessFs::WriteFile
@@ -207,7 +215,7 @@ fn apply_landlock(spec: &VmSpec) -> Result<(), Error> {
     ] {
         ruleset = add_rule(ruleset, path, read_only)?;
     }
-    ruleset = add_rule(ruleset, "/dev/kvm", device)?;
+    ruleset = add_rule(ruleset, "/dev/kvm", kvm)?;
     ruleset = add_rule(ruleset, "/dev/null", device)?;
     ruleset = add_rule(ruleset, "/vm", vm)?;
     let status = ruleset.restrict_self().map_err(|e| fail(&e))?;
