@@ -445,6 +445,37 @@ asyncio.run(main())
                 f"ci.yml references non-existent flake target .#{target}:\n{ev.stderr}",
             )
 
+    def test_ci_rebuild_builds_targets_before_rebuilding(self) -> None:
+        """Design §5 (.github/workflows/ci.yml): `nix build --rebuild` fails on a fresh runner
+        when the target output is not already in /nix/store (and cannot be substituted).
+        Every target passed to `nix build ... --rebuild` in ci.yml must be built without
+        `--rebuild` earlier in the same job."""
+        ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text()
+        # Extract the `build:` job block.
+        m = re.search(r"^  build:\n(.*?)(?=^  \S|\Z)", ci_text, flags=re.M | re.S)
+        self.assertIsNotNone(m, "could not find `build:` job in .github/workflows/ci.yml")
+        build_job = m.group(1)
+
+        built_normally: set[str] = set()
+        for line in build_job.splitlines():
+            for part in re.split(r"&&|;", line):
+                stripped = part.strip()
+                if "nix build" not in stripped:
+                    continue
+                targets = re.findall(r"\.#([A-Za-z0-9_.-]+)", stripped)
+                if "--rebuild" in stripped:
+                    missing = [t for t in targets if t not in built_normally]
+                    self.assertEqual(
+                        missing,
+                        [],
+                        f"ci.yml `build` job runs `nix build --rebuild` on target(s) {missing} that were "
+                        "never built earlier in the job! On a fresh ubuntu-latest runner (no cache), "
+                        "`nix build --rebuild` fails immediately with 'some outputs ... are not valid, "
+                        "so checking is not possible'. Build them once without --rebuild first.",
+                    )
+                else:
+                    built_normally.update(targets)
+
     def test_microvm_workflow_creates_artifact_before_upload(self) -> None:
         """Design §5: microvm.yml uploads result/log.html, so its nix build step must not
         pass --no-link (which prevents the `result` symlink from being created)."""
