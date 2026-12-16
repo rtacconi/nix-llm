@@ -77,8 +77,14 @@ pub enum Constraint {
     SocketFamilies,
     /// `ioctl`: request in the fixed safe set.
     IoctlSafeSet,
+    /// `ioctl`: request in the safe set or a KVM request (type `0xAE`). The
+    /// jailed VMM needs this to drive `/dev/kvm` (experiment E14).
+    IoctlKvm,
     /// `prctl`: option in the fixed safe set.
     PrctlSafeSet,
+    /// `prctl`: the safe set plus `PR_SET_NO_NEW_PRIVS`, so the jailed VMM can
+    /// install Firecracker's own per-thread seccomp filters (experiment E14).
+    PrctlVmm,
     /// `personality`: query or `PER_LINUX` only.
     PersonalityQuery,
     /// `prlimit64`: read only (new limit pointer is NULL).
@@ -92,8 +98,8 @@ impl Constraint {
         match self {
             Self::NoNamespaceFlags => syscall == "clone",
             Self::SocketFamilies => matches!(syscall, "socket" | "socketpair"),
-            Self::IoctlSafeSet => syscall == "ioctl",
-            Self::PrctlSafeSet => syscall == "prctl",
+            Self::IoctlSafeSet | Self::IoctlKvm => syscall == "ioctl",
+            Self::PrctlSafeSet | Self::PrctlVmm => syscall == "prctl",
             Self::PersonalityQuery => syscall == "personality",
             Self::PrlimitGetOnly => syscall == "prlimit64",
             Self::FilterOnly => syscall == "seccomp",
@@ -317,7 +323,18 @@ fn check_rule(profile: &str, r: &AllowRule) -> Result<(), SeccompError> {
         return Err(SeccompError::AlwaysEnosys { profile, syscall });
     }
     if let Some((_, want)) = MUST_CONSTRAIN.iter().find(|(s, _)| *s == r.name) {
-        if r.constraint != Some(*want) {
+        // `ioctl` and `prctl` have a second, VMM-only constraint (design §2.3,
+        // experiment E14): the safe set plus KVM requests / `NO_NEW_PRIVS`.
+        // The VMM-only alternatives are accepted only for the `vmm` profile.
+        let ok = if r.constraint == Some(*want) {
+            true
+        } else if profile == "vmm" {
+            (*want == Constraint::IoctlSafeSet && r.constraint == Some(Constraint::IoctlKvm))
+                || (*want == Constraint::PrctlSafeSet && r.constraint == Some(Constraint::PrctlVmm))
+        } else {
+            false
+        };
+        if !ok {
             let (profile, syscall) = e(&r.name);
             return Err(SeccompError::MissingConstraint {
                 profile,

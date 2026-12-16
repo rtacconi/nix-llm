@@ -74,7 +74,9 @@
         };
 
       # Design §9. One derivation pins the env, the etc skeleton, the executable
-      # allowlist and the seccomp BPF hash.
+      # allowlist and the seccomp BPF hash. For a microVM profile it also builds
+      # the erofs guest root image and pins the VMM, kernel and image in the
+      # `policy.json` `vm` object (design §2.3).
       mkRuntime =
         pkgs: nsbx:
         {
@@ -84,6 +86,8 @@
           allowlist,
         }:
         let
+          profileTOML = builtins.fromTOML (builtins.readFile profile);
+          isMicrovm = profileTOML.backend == "microvm";
           env = pkgs.buildEnv {
             name = "${name}-env";
             paths = packages;
@@ -103,6 +107,65 @@
             : > $out/resolv.conf
           '';
           info = pkgs.closureInfo { rootPaths = [ env etc ]; };
+          # The guest root image holds the runtime closure AND nsbx-stage2 (the
+          # init) and its closure, all at their real store paths.
+          guestInfo = pkgs.closureInfo { rootPaths = [ env etc nsbx ]; };
+          # The guest root image: the runtime closure plus stage 2 at their real
+          # store paths, /init -> stage 2, /bin -> env, the /etc skeleton, and
+          # the seccomp sources baked at /etc/nsbx/seccomp so the guest can
+          # compile the workload filter without the host (design §3.5 step 6).
+          guestImage =
+            pkgs.runCommand "${name}-guest.erofs"
+              {
+                nativeBuildInputs = [ pkgs.erofs-utils ];
+              }
+              ''
+                root=$TMPDIR/root
+                mkdir -p "$root"
+                for p in $(cat ${guestInfo}/store-paths); do
+                  mkdir -p "$root/$(dirname "$p")"
+                  cp -a "$p" "$root/$p"
+                done
+                ln -s ${nsbx}/bin/nsbx-stage2 "$root/init"
+                ln -s ${env}/bin "$root/bin"
+                cp -a ${etc}/. "$root/etc/"
+                chmod -R u+w "$root/etc"
+                mkdir -p "$root/etc/nsbx/seccomp"
+                cp ${./policy/seccomp}/*.toml "$root/etc/nsbx/seccomp/"
+                # The root is read-only, so every mountpoint must already exist.
+                mkdir -p "$root/dev" "$root/proc" "$root/sys" "$root/tmp" \
+                  "$root/workspace" "$root/dev/shm" "$root/.nsbx/cg" \
+                  "$root/workspace/out"
+                mkfs.erofs -T 0 -U 00000000-0000-0000-0000-000000000000 --quiet "$out" "$root"
+              '';
+          vmmCmdline = "console=none 8250.nr_uarts=0 reboot=k panic=-1 ro root=/dev/vda rootfstype=erofs init=/init nsbx.spec=/dev/vdb lsm=landlock";
+          vmmSeccomp = pkgs.runCommand "vmm-seccomp.bin" { nativeBuildInputs = [ nsbx ]; } ''
+            ${nsbx}/bin/nsbx-policy vmm-seccomp --seccomp-dir ${./policy/seccomp} --out "$out"
+          '';
+          vmJson =
+            if isMicrovm then
+              pkgs.runCommand "${name}-vm.json"
+                {
+                  nativeBuildInputs = [ nsbx ];
+                }
+                ''
+                  hash=$(${nsbx}/bin/nsbx-policy vmm-seccomp --seccomp-dir ${./policy/seccomp} --sha256)
+                  cat > "$out" <<EOF
+                  {
+                    "vmm": "${pkgs.firecracker}/bin/firecracker",
+                    "vmm_version": "${pkgs.firecracker.version}",
+                    "kernel": "${guestKernelOf pkgs}/vmlinux",
+                    "kernel_sha256": "$(sha256sum ${guestKernelOf pkgs}/vmlinux | cut -d' ' -f1)",
+                    "image": "${guestImage}",
+                    "image_sha256": "$(sha256sum ${guestImage} | cut -d' ' -f1)",
+                    "cmdline": "${vmmCmdline}",
+                    "vmm_seccomp_sha256": "$hash",
+                    "vsock_ports": { "status": 1024, "stdout": 1025, "stderr": 1026 }
+                  }
+                  EOF
+                ''
+            else
+              null;
           policyScript =
             if pkgs.stdenv.isLinux then
               ''
@@ -112,7 +175,8 @@
                   --seccomp-dir ${./policy/seccomp} \
                   --store-paths ${info}/store-paths \
                   --runtime "$out" \
-                  --out $out/policy.json
+                  --out $out/policy.json \
+                  ${pkgs.lib.optionalString isMicrovm "--vm-json ${vmJson}"}
               ''
             else
               ''
@@ -123,7 +187,11 @@
         in
         pkgs.runCommand "${name}-runtime"
           {
-            passthru = { inherit env etc; };
+            passthru = {
+              inherit env etc;
+              guestImage = if isMicrovm then guestImage else null;
+              vmmSeccomp = if isMicrovm then vmmSeccomp else null;
+            };
           }
           ''
             mkdir -p $out
@@ -134,10 +202,103 @@
             ${policyScript}
             find ${env}/bin \( -type f -o -type l \) | sort > $out/executables
           '';
+      # The guest kernel (design §2.4). Shared by every microVM runtime. The
+      # required drivers are built in (Firecracker has no PCI, and the erofs
+      # root must mount without modules); the forbidden hardening symbols are
+      # disabled.
+      guestKernelOf = pkgs:
+        let
+          # Force the option past the nixpkgs common-config defaults.
+          yes = pkgs.lib.mkForce pkgs.lib.kernel.yes;
+          no = pkgs.lib.mkForce pkgs.lib.kernel.no;
+          kernel = pkgs.linuxPackages_6_12.kernel.override {
+            # The guest is a fully static, single-purpose kernel. Disabling the
+            # forbidden attack-surface symbols (design §2.4), notably MODULES,
+            # is incompatible with nixpkgs' common-config, which pins hundreds
+            # of options to `=m`. Only `structuredExtraConfig` is applied; the
+            # x86_64 defconfig supplies the base. `ignoreConfigErrors` tolerates
+            # symbols the defconfig never asks about.
+            enableCommonConfig = false;
+            ignoreConfigErrors = true;
+            autoModules = false;
+            structuredExtraConfig = {
+              # virtio (mmio) + block + vsock, built in: Firecracker exposes
+              # MMIO virtio devices and the guest has no module loading.
+              VIRTIO = yes;
+              VIRTIO_MMIO = yes;
+              VIRTIO_BLK = yes;
+              VSOCKETS = yes;
+              VIRTIO_VSOCKETS = yes;
+              # Firecracker advertises its devices via ACPI (DSDT). The legacy
+              # `virtio_mmio.device=` cmdline path double-registers the MMIO
+              # region and fails with -EBUSY on kernel 6.12; drop it and rely
+              # on the ACPI path only.
+              VIRTIO_MMIO_CMDLINE_DEVICES = no;
+              # Read-only root and tmpfs.
+              EROFS_FS = yes;
+              TMPFS = yes;
+              # /dev/vda and /dev/vdb must exist for root= and nsbx.spec=.
+              DEVTMPFS = yes;
+              DEVTMPFS_MOUNT = yes;
+              # Namespace and confinement machinery the guest stage 2 needs.
+              CGROUPS = yes;
+              MEMCG = yes;
+              CGROUP_PIDS = yes;
+              CGROUP_CPUACCT = yes;
+              PID_NS = yes;
+              SECURITY_LANDLOCK = yes;
+              SECCOMP = yes;
+              SECCOMP_FILTER = yes;
+              # Hardening: the forbidden attack-surface symbols are off
+              # (design §2.4). vsock keeps NET, but no IPv4/IPv6. IO_URING is
+              # `default y` with its prompt behind `if EXPERT`, so EXPERT is
+              # turned on to make it (and BLK_DEV_UBLK) configurable.
+              # PERF_EVENTS is the one exception: on x86_64 `config X86` selects
+              # it unconditionally, so it stays `y`. It is closed at the syscall
+              # instead — no `policy/seccomp/*.toml` allows `perf_event_open`,
+              # and a workload that calls it ends as `seccomp_kill` (§2.4). The
+              # kernel expression deliberately does not request
+              # `PERF_EVENTS = no`, because a silently ignored request would
+              # hide the real value.
+              EXPERT = yes;
+              USER_NS = no;
+              MODULES = no;
+              KVM = no;
+              BPF_SYSCALL = no;
+              IO_URING = no;
+              BLK_DEV_UBLK = no;
+              USERFAULTFD = no;
+              KEXEC = no;
+              DEVMEM = no;
+              SERIAL_8250_CONSOLE = no;
+              VIRTIO_NET = no;
+              INET = no;
+            };
+          };
+          modDirVersion = kernel.modDirVersion;
+          # The generic kernel wrapper hardcodes `CONFIG_MODULES = "y"` for its
+          # `isModular` flag, so a MODULES=n guest still runs `make
+          # modules_install` (whose `unlink build` fails). Replace the modular
+          # postInstall with a static one that only stages vmlinux and .config.
+          kernel' = kernel.overrideAttrs (_: {
+            postInstall = ''
+              mkdir -p "$modules"
+              mkdir -p "$dev/lib/modules/${modDirVersion}/build"
+              cp vmlinux "$dev/vmlinux"
+              cp .config "$dev/lib/modules/${modDirVersion}/build/.config"
+            '';
+          });
+        in
+        pkgs.runCommand "nsbx-guest-kernel" { } ''
+          mkdir -p $out
+          cp ${kernel'.dev}/vmlinux $out/vmlinux
+          cp ${kernel'.dev}/lib/modules/${modDirVersion}/build/.config $out/.config
+        '';
     in
     {
       packages = forAll (pkgs: {
         nsbx-rust = rustWorkspace pkgs;
+        nsbx = rustWorkspace pkgs;
         default = rustWorkspace pkgs;
         python-compute = mkRuntime pkgs (rustWorkspace pkgs) {
           name = "python-compute";
@@ -156,6 +317,22 @@
           profile = ./policy/profiles/cli-text.toml;
           allowlist = ./policy/allowlists/cli-text.txt;
         };
+      } // pkgs.lib.optionalAttrs (pkgs.stdenv.isLinux && pkgs.stdenv.isx86_64) {
+        # MicroVM backend artefacts (design §2.3). Building these never happens
+        # as part of `nix build .#nsbx`; they are named explicitly.
+        nsbx-guest-kernel = guestKernelOf pkgs;
+        python-compute-vm = mkRuntime pkgs (rustWorkspace pkgs) {
+          name = "python-compute-vm";
+          packages = [ pkgs.python3Minimal ];
+          profile = ./policy/profiles/python-compute-vm.toml;
+          allowlist = ./policy/allowlists/python-compute-vm.txt;
+        };
+        python-compute-vm-guest = (mkRuntime pkgs (rustWorkspace pkgs) {
+          name = "python-compute-vm";
+          packages = [ pkgs.python3Minimal ];
+          profile = ./policy/profiles/python-compute-vm.toml;
+          allowlist = ./policy/allowlists/python-compute-vm.txt;
+        }).passthru.guestImage;
       });
 
       checks = forAll (
@@ -169,6 +346,12 @@
             allowlist = ./policy/allowlists/python-compute.txt;
           };
           registration = pkgs.closureInfo { rootPaths = [ runtime ]; };
+          vmRuntime = mkRuntime pkgs nsbx {
+            name = "python-compute-vm";
+            packages = [ pkgs.python3Minimal ];
+            profile = ./policy/profiles/python-compute-vm.toml;
+            allowlist = ./policy/allowlists/python-compute-vm.txt;
+          };
           jobNode = extra: {
             imports = [
               ./nix/module.nix
@@ -349,6 +532,88 @@
               missing.start()
               missing.fail("nsbx-supervisor --check --strict")
               missing.shutdown()
+            '';
+          };
+        }
+        // pkgs.lib.optionalAttrs (pkgs.stdenv.isLinux && pkgs.stdenv.isx86_64) {
+          # The microVM backend (design §4). Needs three levels of nested KVM
+          # (runner -> NixOS test VM -> Firecracker), so it requires the
+          # `nested-kvm` system feature and fails, not skips, without it
+          # (design §14.1, §5 CI).
+          microvm = pkgs.testers.runNixOSTest {
+            name = "nsbx-microvm";
+            requiredFeatures = {
+              kvm = true;
+              "nixos-test" = true;
+              "nested-kvm" = true;
+            };
+            nodes.microvm = {
+              pkgs,
+              ...
+            }:
+            {
+              imports = [ ./nix/module.nix ];
+              services.nsbx.enable = true;
+              services.nsbx.package = nsbx;
+              services.nsbx.microvm.enable = true;
+              virtualisation.qemu.options = [ "-cpu host" ];
+              environment.systemPackages = [
+                nsbx
+                vmRuntime
+                pkgs.firecracker
+              ];
+              environment.etc."nsbx/profiles".source = ./policy/profiles;
+              environment.etc."nsbx/seccomp".source = ./policy/seccomp;
+              environment.etc."nsbx/principals.json".text = ''
+                [{"id":"agent-a","profiles":["python-compute-vm"]}]
+              '';
+            };
+            testScript = ''
+              microvm.start()
+              microvm.succeed("test -c /dev/kvm")
+              microvm.succeed("mkdir -p /run/nsbx/vm && chmod 700 /run/nsbx/vm")
+              vm_runtime = microvm.succeed("readlink -f ${vmRuntime}").strip()
+              vm_etc = microvm.succeed("readlink -f ${vmRuntime}/etc").strip()
+              microvm.succeed(
+                  "systemd-run --unit=nsbx-vm -p Delegate=yes -p KillMode=control-group "
+                  "-p User=nsbx -p Group=nsbx "
+                  "-p RuntimeDirectory=nsbx-vm -p RuntimeDirectory=nsbx-vm/vm "
+                  "-p RuntimeDirectoryMode=0700 --collect "
+                  "-- env PATH=/run/current-system/sw/bin NSBX_DELEGATED=1 nsbx-supervisor "
+                  "--socket /run/nsbx-vm/sock --idmap /run/nsbx-idmap.sock "
+                  "--policy /etc/nsbx/profiles --seccomp /etc/nsbx/seccomp "
+                  "--principals /etc/nsbx/principals.json "
+                  "--etc " + vm_etc + " --runtime python-compute-vm=" + vm_runtime
+                  + " --microvm --vm-dir /run/nsbx-vm/vm --vcpus-max 2"
+              )
+              microvm.succeed(
+                  "for i in $(seq 1 100); do test -S /run/nsbx-vm/sock && exit 0; sleep 0.1; done; exit 1"
+              )
+              out = microvm.succeed(
+                  "runuser -u nsbx -- nsbx-run --profile python-compute-vm "
+                  "--socket /run/nsbx-vm/sock --principal agent-a -- "
+                  "python3 -c 'print(1)'"
+              )
+              if out.strip() != "1":
+                  raise Exception("microVM stdout was " + repr(out))
+              microvm.succeed(
+                  "nsbx-supervisor --check --microvm --vm-dir /run/nsbx/vm --vcpus-max 2"
+              )
+              # A second, long-running job proves wall/cancel teardown (test 37).
+              microvm.execute(
+                  "runuser -u nsbx -- nsbx-run --profile python-compute-vm "
+                  "--socket /run/nsbx-vm/sock --principal agent-a -- "
+                  "python3 -c 'import time; time.sleep(60)' >/tmp/nsbx-vm.out 2>&1 &"
+              )
+              microvm.succeed(
+                  "for i in $(seq 1 100); do pgrep -x firecracker && exit 0; sleep 0.2; done; exit 1"
+              )
+              microvm.succeed("systemctl stop nsbx-vm.service")
+              # After the supervisor is killed, the vm-dir and cgroup are gone.
+              microvm.fail("pgrep -x nsbx-supervisor")
+              microvm.fail("pgrep -x firecracker")
+              microvm.fail("pgrep -x nsbx-warden")
+              microvm.shutdown()
             '';
           };
         }

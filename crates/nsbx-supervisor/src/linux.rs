@@ -24,6 +24,7 @@ use crate::spawn::{self, Sandbox};
 
 const INITIAL_WINDOW: u64 = 16 * 1024;
 
+#[derive(Debug)]
 struct Config {
     socket: Option<PathBuf>,
     policy: Option<PathBuf>,
@@ -34,12 +35,42 @@ struct Config {
     runtimes: BTreeMap<String, String>,
     check: bool,
     strict: bool,
+    microvm: bool,
+    vm_dir: Option<PathBuf>,
+    vcpus_max: Option<u32>,
 }
 
 pub fn run() -> Result<(), String> {
     let cfg = parse(std::env::args().skip(1))?;
     let gaps = sysctl_gaps();
     if cfg.check {
+        // `--check --microvm` also runs the §3.2 host checks (vm-dir and KVM)
+        // and refuses to succeed when either fails, even in dev mode.
+        if cfg.microvm {
+            let vm_dir = cfg.vm_dir.clone().ok_or("--microvm needs --vm-dir")?;
+            let vcpus_max = cfg.vcpus_max.ok_or("--microvm needs --vcpus-max")?;
+            let host = crate::vm::Host {
+                vm_dir,
+                vcpus_max,
+                vmm_seccomp: Vec::new(),
+            };
+            crate::vm::check_host(&host)?;
+            // §3.2 steps 4-5 need the policy and runtime inputs. When the
+            // operator supplied them all, tie each microVM profile and check
+            // its vcpus too (design §2.5, Test 16).
+            if let (Some(policy_dir), Some(seccomp), Some(etc)) = (
+                cfg.policy.as_deref(),
+                cfg.seccomp.as_deref(),
+                cfg.etc.as_deref(),
+            ) && !cfg.runtimes.is_empty()
+            {
+                let policy = PolicyBundle::load_dir(policy_dir).map_err(|e| e.to_string())?;
+                let vmm_seccomp =
+                    nsbx_policy::bpf::compile_vmm(seccomp).map_err(|e| e.to_string())?;
+                let vmm_sha = nsbx_policy::bpf::vmm_sha256(&vmm_seccomp);
+                check_microvm_profiles(&policy, &cfg.runtimes, seccomp, etc, &vmm_sha, vcpus_max)?;
+            }
+        }
         return finish_check(&gaps, cfg.strict);
     }
     if cfg.strict && !gaps.is_empty() {
@@ -65,6 +96,33 @@ pub fn run() -> Result<(), String> {
     }
     let layout = nsbx_cgroup::Layout::establish().map_err(|e| e.to_string())?;
     layout.reap_abandoned().map_err(|e| e.to_string())?;
+    // With `--microvm`, every prerequisite must be present before the socket
+    // opens (V6, design §3.2). A failed check refuses the whole start.
+    let vm_host = if cfg.microvm {
+        let vm_dir = cfg.vm_dir.clone().ok_or("--microvm needs --vm-dir")?;
+        let vcpus_max = cfg.vcpus_max.ok_or("--microvm needs --vcpus-max")?;
+        let vmm_seccomp = nsbx_policy::bpf::compile_vmm(&seccomp).map_err(|e| e.to_string())?;
+        let vmm_sha = nsbx_policy::bpf::vmm_sha256(&vmm_seccomp);
+        let host = crate::vm::Host {
+            vm_dir,
+            vcpus_max,
+            vmm_seccomp,
+        };
+        crate::vm::check_host(&host)?;
+        // Each microVM profile's co-built `policy.json.vm` must tie, and its
+        // vcpus must fit within --vcpus-max (design §3.2 steps 4 and 5).
+        check_microvm_profiles(
+            &policy,
+            &cfg.runtimes,
+            &seccomp,
+            &etc,
+            &vmm_sha,
+            host.vcpus_max,
+        )?;
+        Some(host)
+    } else {
+        None
+    };
     if socket.exists() {
         std::fs::remove_file(&socket).map_err(|e| e.to_string())?;
     }
@@ -97,6 +155,7 @@ pub fn run() -> Result<(), String> {
             runtimes: &cfg.runtimes,
             idmap: cfg.idmap.as_deref(),
             layout: &layout,
+            vm: vm_host.clone(),
         };
         if let Err(err) = serve(&stream, &host) {
             eprintln!("connection: {err}");
@@ -113,6 +172,50 @@ fn finish_check(gaps: &[String], strict: bool) -> Result<(), String> {
         return Err(gaps.join("; "));
     }
     println!("insecure_dev_mode");
+    Ok(())
+}
+
+/// §3.2 steps 4-5: every microVM profile's co-built `policy.json.vm` must tie
+/// (store paths exist, hashes match, the VMM seccomp hash matches) and its
+/// `vcpus` must fit within `--vcpus-max`. A failed check refuses the whole
+/// start, not just the microVM profiles (design §2.5, §3.2, Test 16).
+fn check_microvm_profiles(
+    policy: &PolicyBundle,
+    runtimes: &BTreeMap<String, String>,
+    seccomp: &Path,
+    etc: &Path,
+    vmm_sha: &str,
+    vcpus_max: u32,
+) -> Result<(), String> {
+    for (name, path) in runtimes {
+        let Some(profile) = policy.get(name) else {
+            continue;
+        };
+        if profile.backend != Backend::Microvm {
+            continue;
+        }
+        let tied = tie_runtime(path, name, profile, seccomp, etc)?;
+        let Some(vm) = tied.vm.as_ref() else {
+            return Err(format!(
+                "microvm profile {name} has no policy.json vm object"
+            ));
+        };
+        if vm.vmm_seccomp_sha256 != vmm_sha {
+            return Err(format!(
+                "microvm profile {name}: vmm seccomp hash {} does not match compiled {vmm_sha}",
+                vm.vmm_seccomp_sha256
+            ));
+        }
+        let vcpus = profile
+            .vm
+            .ok_or_else(|| format!("microvm profile {name} has no [vm] table"))?
+            .vcpus;
+        if vcpus > vcpus_max {
+            return Err(format!(
+                "microvm profile {name} asks for {vcpus} vcpus, above --vcpus-max {vcpus_max}",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -153,14 +256,40 @@ fn serve(stream: &UnixStream, host: &Host<'_>) -> Result<(), String> {
 fn release(job: Live) {
     let _ = job.box_.job.kill();
     let _ = job.box_.job.wait_empty(Duration::from_secs(2));
+    // `finish`/`finish_vm` already reaped both children once the job reached a
+    // terminal state. On any other teardown path (client disconnect, cancel
+    // mid-run, supervisor stop) the stage-2/VMM and warden children are still
+    // unreaped, so reap them here to avoid leaking zombies (design §3.7 step 2).
+    if !job.finished {
+        // `nsbx-warden` does not run inside `job.box_.job`, so the cgroup kill
+        // above does not reach it. It may be blocked in a blocking
+        // `write(STDOUT_OUT/STDERR_OUT/STATUS_OUT)` to a pipe whose read ends we
+        // still hold open. SIGKILL always terminates it (a blocked pipe write is
+        // interruptible), and closing the read ends is defence in depth, so
+        // teardown can never deadlock on a full pipe or a wedged warden
+        // (design §3.7, Tests 19 & 32).
+        let _ = nsbx_sys::pidfd_send_signal(job.warden.as_fd(), libc::SIGKILL);
+        drop(job.box_.stdout);
+        drop(job.box_.stderr);
+        drop(job.box_.status);
+        let _ = nsbx_sys::wait_pidfd(job.box_.pidfd.as_raw_fd());
+        let _ = nsbx_sys::wait_pidfd(job.warden.as_raw_fd());
+    }
     let _ = job.box_.job.remove();
+    if let Some((dir, id)) = &job.vm_cleanup {
+        crate::vm::remove_job_dir(dir, id);
+    }
 }
 
-fn serve_loop(
-    stream: &UnixStream,
-    host: &Host<'_>,
-    live: &mut Option<Live>,
-) -> Result<(), String> {
+/// Send the host→guest TERM control byte 0x01 on the status connection. Guest
+/// PID 1 forwards SIGTERM to the workload's process group (design §2.9).
+fn send_term_byte(job: &Live) {
+    if let Some(term) = &job.vm_term {
+        let _ = nsbx_sys::write_fd(term.as_raw_fd(), &[0x01]);
+    }
+}
+
+fn serve_loop(stream: &UnixStream, host: &Host<'_>, live: &mut Option<Live>) -> Result<(), String> {
     let fd = stream.as_raw_fd();
     let mut buf = Vec::new();
     let mut hello = false;
@@ -170,18 +299,18 @@ fn serve_loop(
     loop {
         if let Some(job) = live.as_mut() {
             pump(fd, job)?;
-            if job.finished {
-                let payload = job.result.clone();
-                let id = job.id.clone();
-                let hash = job.hash.clone();
-                done.insert(id, (hash, payload.clone()));
-                send_raw(fd, &payload)?;
-            }
         }
+        // Tear down before sending the terminal frame: the client observes the
+        // result only after the job directory and cgroup are gone (design §3.7,
+        // Test 32's "no leftover" check), so the cleanup must not race the send.
         if live.as_ref().is_some_and(|job| job.finished) {
-            if let Some(job) = live.take() {
-                release(job);
-            }
+            let job = live.take().expect("checked");
+            let payload = job.result.clone();
+            let id = job.id.clone();
+            let hash = job.hash.clone();
+            release(job);
+            done.insert(id, (hash, payload.clone()));
+            send_raw(fd, &payload)?;
         }
         if buf.is_empty() {
             partial_at = None;
@@ -246,7 +375,11 @@ fn serve_loop(
                     let ack = HelloAck {
                         proto: msg::PROTOCOL_VERSION,
                         supervisor: "nsbx-supervisor/0.1".into(),
-                        features: serde_json::Map::new(),
+                        features: serde_json::Map::from_iter([
+                            ("namespace".into(), serde_json::Value::Bool(true)),
+                            ("microvm".into(), serde_json::Value::Bool(host.vm.is_some())),
+                            ("egress_proxy".into(), serde_json::Value::Bool(false)),
+                        ]),
                         profiles: host.policy.names().map(str::to_string).collect(),
                     };
                     send_json(fd, FrameType::HelloAck, &ack)?;
@@ -267,7 +400,13 @@ fn serve_loop(
                         send_error(fd, "job_id was already used with a different request")?;
                         return Ok(());
                     }
-                    *live = Some(start_job(fd, &submit, host)?);
+                    match start_job(fd, &submit, host)? {
+                        JobStart::Live(job) => *live = Some(job),
+                        JobStart::Exited { id, hash, payload } => {
+                            done.insert(id, (hash, payload.clone()));
+                            send_raw(fd, &payload)?;
+                        }
+                    }
                 }
                 FrameType::Credit => {
                     let credit = msg::Credit::parse(&payload).map_err(|e| e.to_string())?;
@@ -284,10 +423,17 @@ fn serve_loop(
                         && job.id == cancel.job_id.to_string()
                     {
                         job.epoch.bump();
-                        job.cancel = Some(
-                            Instant::now() + Duration::from_millis(u64::from(cancel.grace_ms)),
-                        );
-                        let _ = nsbx_sys::pidfd_send_signal(job.box_.pidfd.as_fd(), 15);
+                        // Clamp the client's grace request to the profile's
+                        // io.grace_max_ms (design §3.6 Cancel row: min(grace, profile)).
+                        let grace = cancel.grace_ms.min(job.grace_max_ms);
+                        job.cancel = Some(Instant::now() + Duration::from_millis(u64::from(grace)));
+                        if job.vm {
+                            // The guest forwards SIGTERM to the workload's process
+                            // group on control byte 0x01 (design §2.9).
+                            send_term_byte(job);
+                        } else {
+                            let _ = nsbx_sys::pidfd_send_signal(job.box_.pidfd.as_fd(), 15);
+                        }
                     }
                 }
                 FrameType::Ping => send_raw_type(fd, FrameType::Pong, &payload)?,
@@ -298,6 +444,22 @@ fn serve_loop(
             }
         }
     }
+}
+
+/// The outcome of accepting a `Submit`. A microVM boot timeout produces a
+/// terminal frame synchronously (there is no live job to pump), which must still
+/// be cached in `done` so a resubmission replays it instead of re-running the
+/// job (design §3.8).
+// The enum is returned once per submission, so the large `Live` payload is not
+// worth boxing.
+#[allow(clippy::large_enum_variant)]
+enum JobStart {
+    Live(Live),
+    Exited {
+        id: String,
+        hash: String,
+        payload: Vec<u8>,
+    },
 }
 
 struct Live {
@@ -313,6 +475,9 @@ struct Live {
     started: Instant,
     wall_at: Instant,
     wall_hit: bool,
+    cpu_budget_ms: u64,
+    cpu_hit: bool,
+    grace_max_ms: u32,
     epoch: Epoch,
     ticket: Ticket,
     cancel: Option<Instant>,
@@ -325,6 +490,15 @@ struct Live {
     runtime: String,
     truncated: bool,
     warden: std::os::fd::OwnedFd,
+    backend: msg::Backend,
+    vm: bool,
+    started_sent: bool,
+    boot_at: Option<Instant>,
+    status_buf: Vec<u8>,
+    vm_setup_failed: Option<String>,
+    vm_exit: Option<String>,
+    vm_cleanup: Option<(PathBuf, String)>,
+    vm_term: Option<std::os::fd::OwnedFd>,
 }
 
 struct Host<'a> {
@@ -335,9 +509,10 @@ struct Host<'a> {
     runtimes: &'a BTreeMap<String, String>,
     idmap: Option<&'a Path>,
     layout: &'a nsbx_cgroup::Layout,
+    vm: Option<crate::vm::Host>,
 }
 
-fn start_job(fd: i32, submit: &Submit, host: &Host<'_>) -> Result<Live, String> {
+fn start_job(fd: i32, submit: &Submit, host: &Host<'_>) -> Result<JobStart, String> {
     let Host {
         policy,
         seccomp,
@@ -346,6 +521,7 @@ fn start_job(fd: i32, submit: &Submit, host: &Host<'_>) -> Result<Live, String> 
         runtimes,
         idmap: idmap_sock,
         layout,
+        vm,
     } = host;
     let Some(principal) = principals.get(&submit.principal) else {
         reject(
@@ -391,13 +567,42 @@ fn start_job(fd: i32, submit: &Submit, host: &Host<'_>) -> Result<Live, String> 
     let profile = policy
         .get(profile_name)
         .ok_or_else(|| format!("unknown profile {profile_name}"))?;
-    if profile.backend != Backend::Namespace {
-        reject(fd, submit, "unsupported_feature", "backend", "microvm")?;
-        return Err("microvm backend is not implemented".into());
-    }
     if effective["network"].as_str() == Some("egress-proxy") {
         reject(fd, submit, "unsupported_feature", "network", "egress-proxy")?;
         return Err("egress proxy is not implemented".into());
+    }
+    // Default-off (V1 / Test 3): a microVM profile is refused before any
+    // --runtime lookup or tie_runtime, so the submission gets
+    // Rejected{unsupported_feature, field: backend}, not a "no --runtime" drop.
+    if profile.backend == Backend::Microvm {
+        let Some(vm_host) = vm else {
+            reject(fd, submit, "unsupported_feature", "backend", "microvm")?;
+            return Err("microvm backend is not enabled".into());
+        };
+        let given = runtimes
+            .get(profile_name)
+            .ok_or_else(|| format!("no --runtime for {profile_name}"))?;
+        let tied = tie_runtime(given, profile_name, profile, seccomp, etc)?;
+        // Re-verify the VMM seccomp hash at claim time, not just at startup
+        // (design §2.3: each hash is recomputed when the job is claimed).
+        if let Some(vm_policy) = &tied.vm {
+            let vmm_sha = nsbx_policy::bpf::vmm_sha256(&vm_host.vmm_seccomp);
+            if vm_policy.vmm_seccomp_sha256 != vmm_sha {
+                return Err(format!(
+                    "microvm profile {profile_name}: vmm seccomp hash changed since startup"
+                ));
+            }
+        }
+        return start_microvm_job(
+            fd,
+            submit,
+            vm_host,
+            layout,
+            *idmap_sock,
+            profile,
+            &effective,
+            &tied,
+        );
     }
     let given = runtimes
         .get(profile_name)
@@ -437,6 +642,7 @@ fn start_job(fd: i32, submit: &Submit, host: &Host<'_>) -> Result<Live, String> 
         .as_u64()
         .unwrap_or(512 * 1024 * 1024);
     let wall_ms = effective["limits"]["wall_ms"].as_u64().unwrap_or(60_000);
+    let cpu_ms = effective["limits"]["cpu_ms"].as_u64().unwrap_or(0);
     let output_cap = effective["limits"]["output_bytes"]
         .as_u64()
         .unwrap_or(1024 * 1024);
@@ -491,6 +697,7 @@ fn start_job(fd: i32, submit: &Submit, host: &Host<'_>) -> Result<Live, String> 
         started_box.stderr,
         started_box.status,
         output_cap,
+        false,
     ) {
         Ok(warden) => warden,
         Err(err) => {
@@ -519,11 +726,11 @@ fn start_job(fd: i32, submit: &Submit, host: &Host<'_>) -> Result<Live, String> 
     )?;
     let epoch = Epoch::new();
     let ticket = epoch.ticket();
-    Ok(Live {
+    Ok(JobStart::Live(Live {
         id: submit.job_id.to_string(),
         hash: submit.request_hash.clone(),
         policy_hash: tied.policy_hash,
-        output_cap: output_cap,
+        output_cap,
         box_: sandbox,
         credit: INITIAL_WINDOW,
         seq: 0,
@@ -532,6 +739,9 @@ fn start_job(fd: i32, submit: &Submit, host: &Host<'_>) -> Result<Live, String> 
         started,
         wall_at: started + Duration::from_millis(wall_ms),
         wall_hit: false,
+        cpu_budget_ms: cpu_ms,
+        cpu_hit: false,
+        grace_max_ms: profile.io.grace_max_ms,
         epoch,
         ticket,
         cancel: None,
@@ -544,18 +754,267 @@ fn start_job(fd: i32, submit: &Submit, host: &Host<'_>) -> Result<Live, String> 
         runtime: root,
         truncated: false,
         warden: warden.pidfd,
-    })
+        backend: msg::Backend::Namespace,
+        vm: false,
+        started_sent: true,
+        boot_at: None,
+        status_buf: Vec::new(),
+        vm_setup_failed: None,
+        vm_exit: None,
+        vm_cleanup: None,
+        vm_term: None,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_microvm_job(
+    fd: i32,
+    submit: &Submit,
+    vm_host: &crate::vm::Host,
+    layout: &nsbx_cgroup::Layout,
+    idmap_sock: Option<&Path>,
+    profile: &nsbx_policy::Profile,
+    effective: &serde_json::Value,
+    tied: &TiedRuntime,
+) -> Result<JobStart, String> {
+    let vm_policy = tied
+        .vm
+        .as_ref()
+        .ok_or_else(|| "microvm profile has no policy.json vm object".to_string())?;
+    let vm_cfg = profile
+        .vm
+        .ok_or_else(|| "microvm profile has no [vm] table".to_string())?;
+    // The guest root already contains the closure, so argv0 stays the bare
+    // executable name; the guest resolves it under its own /bin.
+    let Some(items) = effective["argv"].as_array() else {
+        return Err("effective argv is not a list".into());
+    };
+    let mut argv = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let text = item
+            .as_str()
+            .ok_or_else(|| format!("argv[{i}] is not a string"))?;
+        if text.contains('\n') {
+            return Err("argv contains a newline".into());
+        }
+        argv.push(text.to_string());
+    }
+    let memory = effective["limits"]["memory_bytes"]
+        .as_u64()
+        .unwrap_or(512 * 1024 * 1024);
+    let wall_ms = effective["limits"]["wall_ms"].as_u64().unwrap_or(60_000);
+    let cpu_ms = effective["limits"]["cpu_ms"].as_u64().unwrap_or(0);
+    let output_cap = effective["limits"]["output_bytes"]
+        .as_u64()
+        .unwrap_or(1024 * 1024);
+    let pids = effective["limits"]["pids"].as_u64().unwrap_or(64);
+    let pids = u32::try_from(pids).unwrap_or(64);
+    // The guest image holds the same closure at the same store paths; Landlock
+    // rules in the guest are computed from this list.
+    let closure = spawn::closure_of(&tied.env).map_err(|e| e.to_string())?;
+    let runtime = tied.env.to_str().ok_or("runtime path is not utf-8")?;
+    let mut spec = render_spec(
+        runtime,
+        "/etc",
+        &argv,
+        &closure,
+        &profile.seccomp,
+        Path::new("/etc/nsbx/seccomp"),
+        profile.workspace_exec,
+    );
+    append_identity(&mut spec, &profile.collect_prefixes)?;
+    if profile.proc == ProcMode::Full {
+        spec.push_str("proc\nfull\nmemory_bytes\n");
+        spec.push_str(&memory.to_string());
+        spec.push('\n');
+    }
+    // Guest tmpfs sizes and the workload pids limit come from the profile; the
+    // guest mounts tmpfs with these sizes and bounds its workload cgroup.
+    spec.push_str("storage\n");
+    spec.push_str(&profile.storage.workspace_bytes.to_string());
+    spec.push('\n');
+    spec.push_str(&profile.storage.tmp_bytes.to_string());
+    spec.push('\n');
+    spec.push_str(&profile.storage.shm_bytes.to_string());
+    spec.push('\n');
+    spec.push_str(&profile.storage.headroom_bytes.to_string());
+    spec.push('\n');
+    spec.push_str("pids\n");
+    spec.push_str(&pids.to_string());
+    spec.push('\n');
+    // The guest bounds its workload cgroup with this; the VM's mem_size_mib is
+    // the outer bound, and this is the guest-internal limit.
+    spec.push_str("memory\n");
+    spec.push_str(&memory.to_string());
+    spec.push('\n');
+    send_json(
+        fd,
+        FrameType::Accepted,
+        &Accepted {
+            job_id: submit.job_id,
+            slot: 0,
+        },
+    )?;
+    let started = Instant::now();
+    let map = if dev_mode() {
+        spawn::IdMap::Caller
+    } else {
+        spawn::IdMap::Slot { base: 2_000_000 }
+    };
+    let cpu = if layout.controllers().contains("cpu") {
+        Some((profile.cpu.quota_us, profile.cpu.period_us))
+    } else {
+        None
+    };
+    let id = submit.job_id.simple().to_string();
+    // crate::vm::spawn names the cgroup `jobs/<id>` and the directory `vm-dir/vm-<id>`
+    // from the same id.
+    let (running, vsock) = crate::vm::spawn(
+        vm_host,
+        layout,
+        &id,
+        &spec,
+        vm_policy,
+        vm_cfg.vcpus,
+        memory,
+        vm_cfg.vmm_overhead_bytes,
+        // Host VMM cgroup pids.max is fixed at 64 (design §3.3 step 2); the
+        // workload's narrowed pids bound only the guest workload cgroup.
+        64,
+        cpu,
+        map,
+        idmap_sock,
+        &vm_host.vmm_seccomp,
+        !dev_mode(),
+    )?;
+    let (status, stdout, stderr, status_term) =
+        match crate::vm::accept_vsock(vsock, Duration::from_millis(vm_cfg.boot_timeout_ms)) {
+            Ok(streams) => streams,
+            Err(_) => {
+                // The guest never connected before `boot_timeout_ms` (design
+                // §3.3 step 7). Tear the job down, then emit
+                // `Exited{reason: "setup_failed", stage: "boot"}` so the client
+                // gets a `ResultV1` instead of a dropped connection, and keep
+                // the socket open for the next job.
+                let _ = running.job.kill();
+                let _ = running.job.wait_empty(Duration::from_secs(2));
+                // Reap the jail init (now firecracker) through its pidfd so a
+                // boot timeout does not leak a <defunct> child (design §3.3
+                // step 4 undo: `cgroup.kill, reap`).
+                let _ = nsbx_sys::wait_pidfd(running.pidfd.as_raw_fd());
+                let _ = running.job.remove();
+                crate::vm::remove_job_dir(&vm_host.vm_dir, &id);
+                let payload =
+                    encode_vm_setup_failed(&id, runtime, &tied.policy_hash, "boot", started)?;
+                return Ok(JobStart::Exited {
+                    id: submit.job_id.to_string(),
+                    hash: submit.request_hash.clone(),
+                    payload,
+                });
+            }
+        };
+    let warden = match crate::warden::spawn(stdout, stderr, status, output_cap, true) {
+        Ok(warden) => warden,
+        Err(err) => {
+            let _ = running.job.kill();
+            let _ = running.job.wait_empty(Duration::from_secs(2));
+            let _ = nsbx_sys::wait_pidfd(running.pidfd.as_raw_fd());
+            let _ = running.job.remove();
+            crate::vm::remove_job_dir(&vm_host.vm_dir, &id);
+            return Err(err);
+        }
+    };
+    let sandbox = Sandbox {
+        stdout: warden.stdout,
+        stderr: warden.stderr,
+        report: running.report,
+        status: warden.status,
+        pidfd: running.pidfd,
+        job: running.job,
+    };
+    let epoch = Epoch::new();
+    let ticket = epoch.ticket();
+    Ok(JobStart::Live(Live {
+        id: submit.job_id.to_string(),
+        hash: submit.request_hash.clone(),
+        policy_hash: tied.policy_hash.clone(),
+        output_cap,
+        box_: sandbox,
+        credit: INITIAL_WINDOW,
+        seq: 0,
+        stdout_bytes: 0,
+        stderr_bytes: 0,
+        started,
+        wall_at: started + Duration::from_millis(wall_ms),
+        wall_hit: false,
+        cpu_budget_ms: cpu_ms,
+        cpu_hit: false,
+        grace_max_ms: profile.io.grace_max_ms,
+        epoch,
+        ticket,
+        cancel: None,
+        sandbox_done: false,
+        out_open: true,
+        err_open: true,
+        report: Vec::new(),
+        finished: false,
+        result: Vec::new(),
+        runtime: runtime.to_string(),
+        truncated: false,
+        warden: warden.pidfd,
+        backend: msg::Backend::Microvm,
+        vm: true,
+        started_sent: false,
+        boot_at: Some(started + Duration::from_millis(vm_cfg.boot_timeout_ms)),
+        status_buf: Vec::new(),
+        vm_setup_failed: None,
+        vm_exit: None,
+        vm_cleanup: Some((vm_host.vm_dir.clone(), id)),
+        vm_term: Some(status_term),
+    }))
 }
 
 fn pump(sock: i32, job: &mut Live) -> Result<(), String> {
-    if Instant::now() >= job.wall_at {
-        job.wall_hit = true;
+    // The microVM boot deadline spans VMM exec to the guest's setup record, not
+    // just the vsock connect (design §2.1, §3.8). A guest that connects vsock
+    // and then hangs before writing {"setup":true} is killed here as a boot
+    // failure instead of waiting for wall_timeout_ms.
+    if job.vm
+        && !job.started_sent
+        && job.vm_setup_failed.is_none()
+        && job.boot_at.is_some_and(|at| Instant::now() >= at)
+    {
+        job.vm_setup_failed = Some("boot".into());
+        job.started_sent = true;
         let _ = job.box_.job.kill();
+    }
+    if Instant::now() >= job.wall_at && !job.wall_hit {
+        job.wall_hit = true;
+        if job.vm {
+            // Send the TERM byte, then give the guest a grace period before the
+            // hard cgroup kill (design §3.6 wall row).
+            send_term_byte(job);
+            job.cancel = Some(Instant::now() + Duration::from_secs(2));
+        } else {
+            let _ = job.box_.job.kill();
+        }
     }
     if let Some(deadline) = job.cancel
         && Instant::now() >= deadline
     {
         let _ = job.box_.job.kill();
+    }
+    // CPU budget (design §3.6): poll the cgroup's `cpu.stat` (which includes
+    // VMM overhead for a microVM job) and kill when the summed user+system time
+    // reaches `limits.cpu_ms`.
+    if job.cpu_budget_ms > 0 && !job.cpu_hit {
+        if let Ok((user_us, sys_us)) = job.box_.job.cpu_usage() {
+            let total_us = user_us.saturating_add(sys_us);
+            if total_us >= job.cpu_budget_ms.saturating_mul(1000) {
+                job.cpu_hit = true;
+                let _ = job.box_.job.kill();
+            }
+        }
     }
     let mut polls = Vec::new();
     if job.credit > 0 && job.out_open {
@@ -603,8 +1062,69 @@ fn pump(sock: i32, job: &mut Live) -> Result<(), String> {
         job.truncated = true;
         let _ = job.box_.job.kill();
     }
+    if job.vm {
+        process_vm_status(sock, job)?;
+    }
     if job.sandbox_done && !job.out_open && !job.err_open && !job.finished {
         finish(sock, job)?;
+    }
+    Ok(())
+}
+
+/// Read and process the guest's status records (setup first, then exit) from
+/// the warden's status pipe. This is the moment the host emits `Started`
+/// (design §3.3 step 8).
+fn process_vm_status(sock: i32, job: &mut Live) -> Result<(), String> {
+    loop {
+        let mut tmp = [0u8; 4096];
+        match nsbx_sys::read_fd(job.box_.status.as_raw_fd(), &mut tmp) {
+            Ok(0) => return Ok(()),
+            Ok(n) => {
+                job.status_buf.extend_from_slice(&tmp[..n]);
+                if job.status_buf.len() > 1_048_576 {
+                    return Err("status record is too large".into());
+                }
+            }
+            Err(err) if would_block(&err) => break,
+            Err(_) => break,
+        }
+    }
+    // Drain whole lines. `job.status_buf` holds only unprocessed bytes after
+    // each record is removed below, so `take_until_newline` is cheap.
+    while let Some(pos) = job.status_buf.iter().position(|&b| b == b'\n') {
+        let line: Vec<u8> = job.status_buf.drain(..=pos).collect();
+        let line = String::from_utf8_lossy(&line);
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let value: serde_json::Value =
+            serde_json::from_str(line).unwrap_or(serde_json::Value::Null);
+        if let Some(setup) = value.get("setup") {
+            if !job.started_sent {
+                if setup == &serde_json::Value::Bool(true) {
+                    let setup_us =
+                        u64::try_from(job.started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    send_json(
+                        sock,
+                        FrameType::Started,
+                        &Started {
+                            job_id: job.id.parse().map_err(|_| "job id".to_string())?,
+                            setup_us,
+                        },
+                    )?;
+                    job.started_sent = true;
+                } else if let Some(stage) = setup.as_str() {
+                    job.vm_setup_failed = Some(format!("guest:{stage}"));
+                    job.started_sent = true;
+                    let _ = job.box_.job.kill();
+                }
+            }
+            continue;
+        }
+        if value.get("exit").is_some() || value.get("signal").is_some() {
+            job.vm_exit = Some(line.to_string());
+        }
     }
     Ok(())
 }
@@ -657,7 +1177,20 @@ fn drain(sock: i32, job: &mut Live, stdout: bool) -> Result<bool, String> {
 
 fn finish(sock: i32, job: &mut Live) -> Result<(), String> {
     let waited = nsbx_sys::wait_pidfd(job.box_.pidfd.as_raw_fd()).map_err(|e| e.to_string())?;
-    let _ = nsbx_sys::wait_pidfd(job.warden.as_raw_fd());
+    // The warden must exit 0: a non-zero exit (or a signal) means it rejected a
+    // malformed record or crashed, which is a security event, not a clean exit
+    // (design §3.6 F12, §3.8, Test 38).
+    let warden_wait = nsbx_sys::wait_pidfd(job.warden.as_raw_fd());
+    let warden_failed = !matches!(&warden_wait, Ok(w) if w.exited() && w.exit_code() == Some(0));
+    if job.vm {
+        return finish_vm(
+            sock,
+            job,
+            waited.exit_code(),
+            waited.signal(),
+            warden_failed,
+        );
+    }
     let mut status_buf = Vec::new();
     loop {
         let mut tmp = [0u8; 4096];
@@ -676,16 +1209,19 @@ fn finish(sock: i32, job: &mut Live) -> Result<(), String> {
     let failure = setup_failure(&report);
     let oom_kills = job.box_.job.oom_kills().unwrap_or(0);
     let memory_peak = job.box_.job.memory_peak().unwrap_or(0);
+    let (cpu_user_us, cpu_sys_us) = job.box_.job.cpu_usage().unwrap_or((0, 0));
     let produced = job.stdout_bytes.saturating_add(job.stderr_bytes);
     let capped = job.output_cap > 0 && produced >= job.output_cap;
-    let (reason, exit_code) = termination(
-        failure.is_some(),
-        job.wall_hit,
-        job.cancel.is_some(),
-        oom_kills > 0,
-        capped,
-        waited.exit_code(),
-    );
+    let (reason, exit_code) = termination(TerminationCauses {
+        setup_failed: failure.is_some(),
+        wall: job.wall_hit,
+        cpu: job.cpu_hit,
+        cancel: job.cancel.is_some(),
+        oom: oom_kills > 0,
+        output_capped: capped,
+        warden_failed,
+        exit: waited.exit_code(),
+    });
     let result = ResultV1 {
         job_id: job.id.parse().map_err(|_| "job id".to_string())?,
         reason,
@@ -693,8 +1229,8 @@ fn finish(sock: i32, job: &mut Live) -> Result<(), String> {
         exit_code,
         signal: None,
         wall_ms: u64::try_from(job.started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        cpu_user_us: 0,
-        cpu_sys_us: 0,
+        cpu_user_us,
+        cpu_sys_us,
         memory_peak_bytes: memory_peak,
         oom_kills,
         pids_limit_hits: 0,
@@ -706,8 +1242,123 @@ fn finish(sock: i32, job: &mut Live) -> Result<(), String> {
         runtime: job.runtime.clone(),
         policy_hash: job.policy_hash.clone(),
         insecure_dev_mode: dev_mode(),
+        backend: job.backend,
+        memory_peak_source: msg::PeakSource::Host,
     };
     let _ = sock;
+    job.result = encode(
+        FrameType::Exited,
+        &serde_json::to_vec(&result).map_err(|e| e.to_string())?,
+    )?;
+    job.finished = true;
+    let _ = job.box_.job.kill();
+    Ok(())
+}
+
+fn finish_vm(
+    sock: i32,
+    job: &mut Live,
+    _vmm_exit: Option<i32>,
+    vmm_signal: Option<i32>,
+    warden_failed: bool,
+) -> Result<(), String> {
+    // Drain any status record that raced the VMM exit.
+    let _ = process_vm_status(sock, job);
+    let mut exit_code = None;
+    let mut signal = None;
+    let mut guest_oom = false;
+    let mut guest_peak = 0u64;
+    let mut artifacts = Vec::new();
+    if let Some(line) = &job.vm_exit
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(line)
+    {
+        exit_code = value.get("exit").and_then(|v| v.as_i64()).map(|v| v as i32);
+        signal = value
+            .get("signal")
+            .and_then(|v| v.as_i64())
+            .map(|v| v as i32);
+        guest_oom = value.get("oom").and_then(|v| v.as_bool()).unwrap_or(false);
+        guest_peak = value
+            .get("memory_peak_bytes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        artifacts = parse_artifacts(line.as_bytes());
+    }
+    let failure = job.vm_setup_failed.clone();
+    let oom_kills = job.box_.job.oom_kills().unwrap_or(0);
+    let host_oom = oom_kills > 0;
+    let host_peak = job.box_.job.memory_peak().unwrap_or(0);
+    let produced = job.stdout_bytes.saturating_add(job.stderr_bytes);
+    let capped = job.output_cap > 0 && produced >= job.output_cap;
+    const SIGSYS: i32 = 31;
+    let (reason, stage, code) = if failure.is_some() {
+        (TerminationReason::SetupFailed, failure, exit_code)
+    } else if job.wall_hit {
+        (TerminationReason::WallTimeout, None, None)
+    } else if job.cpu_hit {
+        (TerminationReason::CpuBudget, None, None)
+    } else if job.cancel.is_some() {
+        (TerminationReason::Cancelled, None, None)
+    } else if host_oom {
+        (TerminationReason::SandboxDied, Some("vmm_oom".into()), None)
+    } else if vmm_signal == Some(SIGSYS) {
+        // The VMM itself was killed by its own seccomp filter (design §3.6).
+        (
+            TerminationReason::SandboxDied,
+            Some("vmm_seccomp".into()),
+            None,
+        )
+    } else if warden_failed {
+        // A dead warden makes every guest-reported cause (oom, signal, exit
+        // code) untrustworthy, so it outranks them (design §3.6 F12).
+        (TerminationReason::SandboxDied, None, None)
+    } else if guest_oom {
+        (TerminationReason::Oom, None, None)
+    } else if capped {
+        (TerminationReason::OutputLimit, None, None)
+    } else if signal == Some(SIGSYS) {
+        (TerminationReason::SeccompKill, None, None)
+    } else if signal.is_some() {
+        (TerminationReason::Signaled, None, None)
+    } else if let Some(code) = exit_code {
+        (TerminationReason::Exited, None, Some(code))
+    } else {
+        (TerminationReason::SandboxDied, None, None)
+    };
+    // Guest peak wins when the guest reported one; host cgroup peak otherwise.
+    let memory_peak = if guest_peak > 0 {
+        guest_peak
+    } else {
+        host_peak
+    };
+    let (cpu_user_us, cpu_sys_us) = job.box_.job.cpu_usage().unwrap_or((0, 0));
+    let result = ResultV1 {
+        job_id: job.id.parse().map_err(|_| "job id".to_string())?,
+        reason,
+        stage,
+        exit_code: code,
+        signal,
+        wall_ms: u64::try_from(job.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        cpu_user_us,
+        cpu_sys_us,
+        memory_peak_bytes: memory_peak,
+        oom_kills,
+        pids_limit_hits: 0,
+        stdout_bytes: job.stdout_bytes,
+        stderr_bytes: job.stderr_bytes,
+        output_truncated: job.truncated,
+        artifacts,
+        cleanup: Cleanup::Ok,
+        runtime: job.runtime.clone(),
+        policy_hash: job.policy_hash.clone(),
+        insecure_dev_mode: dev_mode(),
+        backend: job.backend,
+        memory_peak_source: if guest_peak > 0 {
+            msg::PeakSource::Guest
+        } else {
+            msg::PeakSource::Host
+        },
+    };
     job.result = encode(
         FrameType::Exited,
         &serde_json::to_vec(&result).map_err(|e| e.to_string())?,
@@ -726,25 +1377,35 @@ fn setup_failure(report: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn termination(
+/// The cause flags for a namespace-backend job, resolved into a single
+/// termination reason in priority order (design §3.6).
+struct TerminationCauses {
     setup_failed: bool,
     wall: bool,
+    cpu: bool,
     cancel: bool,
     oom: bool,
     output_capped: bool,
+    warden_failed: bool,
     exit: Option<i32>,
-) -> (TerminationReason, Option<i32>) {
-    if setup_failed {
-        (TerminationReason::SetupFailed, exit)
-    } else if wall {
+}
+
+fn termination(causes: TerminationCauses) -> (TerminationReason, Option<i32>) {
+    if causes.setup_failed {
+        (TerminationReason::SetupFailed, causes.exit)
+    } else if causes.wall {
         (TerminationReason::WallTimeout, None)
-    } else if cancel && exit.is_none() {
+    } else if causes.cpu {
+        (TerminationReason::CpuBudget, None)
+    } else if causes.cancel && causes.exit.is_none() {
         (TerminationReason::Cancelled, None)
-    } else if oom {
+    } else if causes.warden_failed {
+        (TerminationReason::SandboxDied, None)
+    } else if causes.oom {
         (TerminationReason::Oom, None)
-    } else if output_capped {
+    } else if causes.output_capped {
         (TerminationReason::OutputLimit, None)
-    } else if let Some(code) = exit {
+    } else if let Some(code) = causes.exit {
         (TerminationReason::Exited, Some(code))
     } else {
         // The supervisor did not ask for this signal. Init or the workload died.
@@ -755,6 +1416,7 @@ fn termination(
 struct TiedRuntime {
     env: PathBuf,
     policy_hash: String,
+    vm: Option<nsbx_policy::document::VmPolicy>,
 }
 
 /// Production runtimes are the `mkRuntime` output: `policy.json` names that
@@ -776,6 +1438,7 @@ fn tie_runtime(
         return Ok(TiedRuntime {
             env: root.to_path_buf(),
             policy_hash: "insecure-dev".into(),
+            vm: None,
         });
     }
     let text = std::fs::read_to_string(&policy_path).map_err(|e| e.to_string())?;
@@ -799,6 +1462,26 @@ fn tie_runtime(
             doc.profile_version, profile.version
         ));
     }
+    // A microVM profile's policy.json must carry the co-built `vm` object, and
+    // a namespace profile's must not (design §2.3).
+    let vm = match (profile.backend, doc.vm.as_ref()) {
+        (nsbx_policy::profile::Backend::Microvm, Some(vm)) => {
+            nsbx_policy::document::check_vm(vm)?;
+            nsbx_policy::document::check_vm_files(vm)?;
+            Some(vm.clone())
+        }
+        (nsbx_policy::profile::Backend::Microvm, None) => {
+            return Err(format!(
+                "microvm profile {profile_name} has no policy.json vm object"
+            ));
+        }
+        (nsbx_policy::profile::Backend::Namespace, Some(_)) => {
+            return Err(format!(
+                "namespace profile {profile_name} must not carry a vm object"
+            ));
+        }
+        (nsbx_policy::profile::Backend::Namespace, None) => None,
+    };
     let env = std::fs::canonicalize(root.join("env")).map_err(|e| format!("runtime env: {e}"))?;
     let etc_tied =
         std::fs::canonicalize(root.join("etc")).map_err(|e| format!("runtime etc: {e}"))?;
@@ -820,10 +1503,7 @@ fn tie_runtime(
     if !paths.iter().any(|path| path == env_s) {
         return Err("runtime env is not in the co-built closure".into());
     }
-    let digest = format!(
-        "{:016x}",
-        nsbx_policy::document::landlock_digest(&paths)
-    );
+    let digest = format!("{:016x}", nsbx_policy::document::landlock_digest(&paths));
     if digest != doc.landlock_digest {
         return Err("landlock digest does not match store-paths".into());
     }
@@ -841,6 +1521,7 @@ fn tie_runtime(
     Ok(TiedRuntime {
         env,
         policy_hash: doc.bpf_hash,
+        vm,
     })
 }
 
@@ -1001,6 +1682,46 @@ fn encode(ty: FrameType, payload: &[u8]) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
+/// Encode the terminal `Exited` frame for a microVM setup failure that happens
+/// before a warden exists (e.g. the §3.3 step 7 boot timeout). The caller has
+/// already torn the job down; this only reports the `ResultV1` so the client
+/// sees `setup_failed` at `stage` instead of a dropped connection.
+fn encode_vm_setup_failed(
+    id: &str,
+    runtime: &str,
+    policy_hash: &str,
+    stage: &str,
+    started: Instant,
+) -> Result<Vec<u8>, String> {
+    let result = ResultV1 {
+        job_id: id.parse().map_err(|_| "job id".to_string())?,
+        reason: TerminationReason::SetupFailed,
+        stage: Some(stage.to_string()),
+        exit_code: None,
+        signal: None,
+        wall_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        cpu_user_us: 0,
+        cpu_sys_us: 0,
+        memory_peak_bytes: 0,
+        oom_kills: 0,
+        pids_limit_hits: 0,
+        stdout_bytes: 0,
+        stderr_bytes: 0,
+        output_truncated: false,
+        artifacts: Vec::new(),
+        cleanup: Cleanup::Ok,
+        runtime: runtime.to_string(),
+        policy_hash: policy_hash.to_string(),
+        insecure_dev_mode: dev_mode(),
+        backend: msg::Backend::Microvm,
+        memory_peak_source: msg::PeakSource::Host,
+    };
+    encode(
+        FrameType::Exited,
+        &serde_json::to_vec(&result).map_err(|e| e.to_string())?,
+    )
+}
+
 fn write_all(fd: i32, mut buf: &[u8]) -> Result<(), String> {
     while !buf.is_empty() {
         let n = nsbx_sys::write_fd(fd, buf).map_err(|e| e.to_string())?;
@@ -1056,6 +1777,9 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Config, String> {
         runtimes: BTreeMap::new(),
         check: false,
         strict: false,
+        microvm: false,
+        vm_dir: None,
+        vcpus_max: None,
     };
     let mut i = 0;
     while i < args.len() {
@@ -1069,6 +1793,18 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Config, String> {
         match arg {
             "--check" => cfg.check = true,
             "--strict" => cfg.strict = true,
+            "--microvm" => cfg.microvm = true,
+            "--vm-dir" => cfg.vm_dir = Some(PathBuf::from(next(&mut i)?)),
+            "--vcpus-max" => {
+                let value = next(&mut i)?;
+                let n: u32 = value
+                    .parse()
+                    .map_err(|_| format!("--vcpus-max needs an integer, got {value}"))?;
+                if n == 0 {
+                    return Err("--vcpus-max must be at least 1".into());
+                }
+                cfg.vcpus_max = Some(n);
+            }
             "--socket" => cfg.socket = Some(PathBuf::from(next(&mut i)?)),
             "--policy" => cfg.policy = Some(PathBuf::from(next(&mut i)?)),
             "--seccomp" => cfg.seccomp = Some(PathBuf::from(next(&mut i)?)),
@@ -1084,13 +1820,16 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Config, String> {
             }
             "--help" => {
                 println!(
-                    "nsbx-supervisor --socket PATH --policy DIR --seccomp DIR --principals FILE --etc DIR --runtime NAME=STORE [--idmap SOCK] [--check] [--strict]"
+                    "nsbx-supervisor --socket PATH --policy DIR --seccomp DIR --principals FILE --etc DIR --runtime NAME=STORE [--idmap SOCK] [--microvm --vm-dir DIR --vcpus-max N] [--check] [--strict]"
                 );
                 std::process::exit(0);
             }
             other => return Err(format!("unknown argument {other}")),
         }
         i += 1;
+    }
+    if !cfg.microvm && (cfg.vm_dir.is_some() || cfg.vcpus_max.is_some()) {
+        return Err("--vm-dir and --vcpus-max require --microvm".into());
     }
     Ok(cfg)
 }
@@ -1130,21 +1869,80 @@ mod tests {
 
     #[test]
     fn wall_timeout_outranks_a_signal() {
-        let (reason, code) = termination(false, true, true, false, false, None);
+        let (reason, code) = termination(TerminationCauses {
+            setup_failed: false,
+            wall: true,
+            cpu: false,
+            cancel: true,
+            oom: false,
+            output_capped: false,
+            warden_failed: false,
+            exit: None,
+        });
         assert_eq!(reason, TerminationReason::WallTimeout);
         assert_eq!(code, None);
     }
 
     #[test]
     fn a_signal_without_a_supervisor_kill_is_sandbox_died() {
-        let (reason, code) = termination(false, false, false, false, false, None);
+        let (reason, code) = termination(TerminationCauses {
+            setup_failed: false,
+            wall: false,
+            cpu: false,
+            cancel: false,
+            oom: false,
+            output_capped: false,
+            warden_failed: false,
+            exit: None,
+        });
+        assert_eq!(reason, TerminationReason::SandboxDied);
+        assert_eq!(code, None);
+    }
+
+    #[test]
+    fn cpu_budget_outranks_a_signal() {
+        let (reason, code) = termination(TerminationCauses {
+            setup_failed: false,
+            wall: false,
+            cpu: true,
+            cancel: false,
+            oom: false,
+            output_capped: false,
+            warden_failed: false,
+            exit: None,
+        });
+        assert_eq!(reason, TerminationReason::CpuBudget);
+        assert_eq!(code, None);
+    }
+
+    #[test]
+    fn a_warden_failure_is_sandbox_died() {
+        let (reason, code) = termination(TerminationCauses {
+            setup_failed: false,
+            wall: false,
+            cpu: false,
+            cancel: false,
+            oom: false,
+            output_capped: false,
+            warden_failed: true,
+            exit: Some(0),
+        });
         assert_eq!(reason, TerminationReason::SandboxDied);
         assert_eq!(code, None);
     }
 
     #[test]
     fn oom_outranks_a_normal_exit_code() {
-        let (reason, _) = termination(false, false, false, true, false, Some(0));
+        let (reason, _) = termination(TerminationCauses {
+            setup_failed: false,
+            wall: false,
+            cpu: false,
+            cancel: false,
+            oom: true,
+            output_capped: false,
+            warden_failed: false,
+            exit: Some(0),
+        });
         assert_eq!(reason, TerminationReason::Oom);
     }
 
@@ -1153,7 +1951,16 @@ mod tests {
         let report = "/\n/tmp\nERR chown: Operation not permitted (os error 1)\n";
         let failure = setup_failure(report);
         assert!(failure.is_some());
-        let (reason, code) = termination(failure.is_some(), false, false, false, false, Some(99));
+        let (reason, code) = termination(TerminationCauses {
+            setup_failed: failure.is_some(),
+            wall: false,
+            cpu: false,
+            cancel: false,
+            oom: false,
+            output_capped: false,
+            warden_failed: false,
+            exit: Some(99),
+        });
         assert_eq!(reason, TerminationReason::SetupFailed);
         assert_eq!(code, Some(99));
     }
@@ -1168,8 +1975,52 @@ mod tests {
     }
 
     #[test]
+    fn microvm_flags_require_microvm() {
+        // --vm-dir or --vcpus-max without --microvm is an error (design §2.5).
+        let err = parse(["--vm-dir".into(), "/run/nsbx/vm".into()].into_iter()).unwrap_err();
+        assert!(err.contains("--microvm"), "{err}");
+        let err = parse(["--vcpus-max".into(), "2".into()].into_iter()).unwrap_err();
+        assert!(err.contains("--microvm"), "{err}");
+        // With --microvm both are accepted, and vcpus-max must be positive.
+        let cfg = parse(
+            [
+                "--microvm".into(),
+                "--vm-dir".into(),
+                "/run/nsbx/vm".into(),
+                "--vcpus-max".into(),
+                "2".into(),
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+        assert!(cfg.microvm);
+        assert_eq!(cfg.vcpus_max, Some(2));
+        let err = parse(
+            [
+                "--microvm".into(),
+                "--vm-dir".into(),
+                "/run/nsbx/vm".into(),
+                "--vcpus-max".into(),
+                "0".into(),
+            ]
+            .into_iter(),
+        )
+        .unwrap_err();
+        assert!(err.contains("vcpus-max"), "{err}");
+    }
+
+    #[test]
     fn a_clean_exit_stays_exited() {
-        let (reason, code) = termination(false, false, false, false, false, Some(0));
+        let (reason, code) = termination(TerminationCauses {
+            setup_failed: false,
+            wall: false,
+            cpu: false,
+            cancel: false,
+            oom: false,
+            output_capped: false,
+            warden_failed: false,
+            exit: Some(0),
+        });
         assert_eq!(reason, TerminationReason::Exited);
         assert_eq!(code, Some(0));
     }

@@ -79,6 +79,81 @@ pub fn fingerprint(programs: &[BpfProgram]) -> u64 {
     state
 }
 
+/// Compile the outer VMM filter from `policy/seccomp/vmm.toml` in `dir` (design
+/// §2.3, experiment E14). Returns the encoded, deterministic byte string.
+pub fn compile_vmm(dir: &Path) -> Result<Vec<u8>, CompileError> {
+    let sources = load_sources(dir)?;
+    let resolved = crate::seccomp::resolve("vmm", &sources).map_err(|e| CompileError::Source {
+        path: dir.display().to_string(),
+        message: e.to_string(),
+    })?;
+    let programs = compile(&resolved)?;
+    Ok(encode(&programs))
+}
+
+/// Hex SHA-256 of the encoded VMM filter, the value co-built into
+/// `policy.json.vm.vmm_seccomp_sha256`.
+pub fn vmm_sha256(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Serialise stacked programs to a deterministic byte string: `count u32 LE`,
+/// then per program `len u32 LE` and each `sock_filter` as
+/// `code u16 LE | jt u8 | jf u8 | k u32 LE`.
+pub fn encode(programs: &[BpfProgram]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(programs.len() as u32).to_le_bytes());
+    for prog in programs {
+        out.extend_from_slice(&(prog.len() as u32).to_le_bytes());
+        for inst in prog {
+            out.extend_from_slice(&inst.code.to_le_bytes());
+            out.push(inst.jt);
+            out.push(inst.jf);
+            out.extend_from_slice(&inst.k.to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Inverse of [`encode`]. Rejects a truncated or malformed buffer.
+pub fn decode(bytes: &[u8]) -> Result<Vec<BpfProgram>, String> {
+    let mut rest = bytes;
+    let mut take = |n: usize| -> Result<&[u8], String> {
+        if rest.len() < n {
+            return Err("vmm seccomp is truncated".into());
+        }
+        let (head, tail) = rest.split_at(n);
+        rest = tail;
+        Ok(head)
+    };
+    let count = u32::from_le_bytes(take(4)?.try_into().map_err(|_| "count".to_string())?);
+    if count > 16 {
+        return Err("vmm seccomp has too many programs".into());
+    }
+    let mut programs = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let len = u32::from_le_bytes(take(4)?.try_into().map_err(|_| "len".to_string())?);
+        if len > 4096 {
+            return Err("vmm seccomp program is too long".into());
+        }
+        let mut prog = Vec::with_capacity(len as usize);
+        for _ in 0..len {
+            let code = u16::from_le_bytes(take(2)?.try_into().map_err(|_| "code".to_string())?);
+            let jt = take(1)?[0];
+            let jf = take(1)?[0];
+            let k = u32::from_le_bytes(take(4)?.try_into().map_err(|_| "k".to_string())?);
+            prog.push(sock_filter { code, jt, jf, k });
+        }
+        programs.push(prog);
+    }
+    if !rest.is_empty() {
+        return Err("vmm seccomp has trailing bytes".into());
+    }
+    Ok(programs)
+}
+
 pub fn compile(profile: &ResolvedSeccomp) -> Result<Vec<BpfProgram>, CompileError> {
     let arch = TargetArch::try_from(std::env::consts::ARCH).map_err(|_| CompileError::Arch)?;
     let mut programs = vec![x32_program()];
@@ -300,10 +375,29 @@ fn constrained(rule: &crate::seccomp::ResolvedRule) -> Result<Vec<SeccompRule>, 
             .into_iter()
             .map(|req| one(1, SeccompCmpOp::Eq, req))
             .collect::<Result<Vec<_>, _>>()?,
+        Some(crate::seccomp::Constraint::IoctlKvm) => {
+            // The safe set plus every KVM request (type 0xAE): `(arg1 >> 8) ==
+            // 0xAE` is `(arg1 & 0xFF00) == 0xAE00`. Experiment E14 traced only
+            // KVM and terminal requests.
+            let mut rules = ioctl_requests()
+                .into_iter()
+                .map(|req| one(1, SeccompCmpOp::Eq, req))
+                .collect::<Result<Vec<_>, _>>()?;
+            rules.push(one(1, SeccompCmpOp::MaskedEq(0x0000_FF00), 0x0000_AE00)?);
+            rules
+        }
         Some(crate::seccomp::Constraint::PrctlSafeSet) => prctl_options()
             .into_iter()
             .map(|opt| one(0, SeccompCmpOp::Eq, opt))
             .collect::<Result<Vec<_>, _>>()?,
+        Some(crate::seccomp::Constraint::PrctlVmm) => {
+            let mut rules = prctl_options()
+                .into_iter()
+                .map(|opt| one(0, SeccompCmpOp::Eq, opt))
+                .collect::<Result<Vec<_>, _>>()?;
+            rules.push(one(0, SeccompCmpOp::Eq, libc::PR_SET_NO_NEW_PRIVS as u64)?);
+            rules
+        }
         Some(crate::seccomp::Constraint::PersonalityQuery) => vec![
             one(0, SeccompCmpOp::Eq, 0)?,
             one(0, SeccompCmpOp::Eq, 0xffff_ffff)?,
@@ -393,6 +487,7 @@ fn number(name: &str) -> Option<i64> {
         "access" => Some(libc::SYS_access),
         "pipe" => Some(libc::SYS_pipe),
         "dup" => Some(libc::SYS_dup),
+        "dup2" => Some(libc::SYS_dup2),
         "dup3" => Some(libc::SYS_dup3),
         "nanosleep" => Some(libc::SYS_nanosleep),
         "getpid" => Some(libc::SYS_getpid),
@@ -492,6 +587,7 @@ fn number(name: &str) -> Option<i64> {
         "fchmodat" => Some(libc::SYS_fchmodat),
         "faccessat" => Some(libc::SYS_faccessat),
         "pselect6" => Some(libc::SYS_pselect6),
+        "poll" => Some(libc::SYS_poll),
         "ppoll" => Some(libc::SYS_ppoll),
         "unshare" => Some(libc::SYS_unshare),
         "set_mempolicy" => Some(libc::SYS_set_mempolicy),
@@ -501,6 +597,8 @@ fn number(name: &str) -> Option<i64> {
         "epoll_create1" => Some(libc::SYS_epoll_create1),
         "pipe2" => Some(libc::SYS_pipe2),
         "eventfd2" => Some(libc::SYS_eventfd2),
+        "timerfd_create" => Some(libc::SYS_timerfd_create),
+        "timerfd_settime" => Some(libc::SYS_timerfd_settime),
         "prlimit64" => Some(libc::SYS_prlimit64),
         "fanotify_init" => Some(libc::SYS_fanotify_init),
         "name_to_handle_at" => Some(libc::SYS_name_to_handle_at),

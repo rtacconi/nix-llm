@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::narrow::{Denial, Principal, Request, narrow};
-use crate::profile::Profile;
+use crate::profile::{Backend, Profile};
 
 #[derive(Debug, Error)]
 pub enum BundleError {
@@ -113,9 +113,22 @@ impl PolicyBundle {
 
     /// A machine-readable description of what a job under `name` can and
     /// cannot do, for agents to read before acting (design §12.1).
+    ///
+    /// `implemented.microvm` is `true` when the profile is a microVM profile;
+    /// the orchestrator ANDs it with the supervisor's `features.microvm` so a
+    /// microVM profile is only "implemented" when the backend is actually on.
     pub fn environment(&self, name: &str) -> Option<Value> {
         let p = self.profiles.get(name)?;
-        Some(json!({
+        let microvm = p.backend == Backend::Microvm;
+        let mut notes = vec![
+            "No shell is available unless it is listed in executables.".to_string(),
+            "Writes outside the writable paths fail with EROFS or EACCES.".to_string(),
+            "With network mode none there is no DNS and no route; connections fail immediately."
+                .to_string(),
+            "Exceeding a limit returns a structured denial naming the field and the allowed value."
+                .to_string(),
+        ];
+        let mut value = json!({
             "profile": p.name,
             "version": p.version,
             "backend": p.backend,
@@ -134,20 +147,30 @@ impl PolicyBundle {
                 "write_back": p.write_back,
             },
             "implemented": {
-                "namespace": p.backend == crate::profile::Backend::Namespace,
+                "namespace": p.backend == Backend::Namespace,
                 "egress_proxy": false,
-                "microvm": false,
+                "microvm": microvm,
             },
             "limits": { "max": p.limits, "defaults": p.defaults },
             "env_allow": p.env_allow,
             "proc": p.proc,
-            "notes": [
-                "No shell is available unless it is listed in executables.",
-                "Writes outside the writable paths fail with EROFS or EACCES.",
-                "With network mode none there is no DNS and no route; connections fail immediately.",
-                "Exceeding a limit returns a structured denial naming the field and the allowed value."
-            ],
-        }))
+            "notes": notes,
+        });
+        if microvm {
+            if let Some(vm) = p.vm {
+                value["vm"] = json!({
+                    "vcpus": vm.vcpus,
+                    "boot_timeout_ms": vm.boot_timeout_ms,
+                    "vmm_overhead_bytes": vm.vmm_overhead_bytes,
+                });
+            }
+            notes.push(
+                "Runs in a dedicated VM with its own kernel; /proc and /sys describe the guest."
+                    .to_string(),
+            );
+            value["notes"] = json!(notes);
+        }
+        Some(value)
     }
 }
 
@@ -219,5 +242,31 @@ mod tests {
         .unwrap();
         let r = PolicyBundle::from_tomls([("a".into(), text.clone()), ("b".into(), text)]);
         assert!(matches!(r, Err(BundleError::Duplicate(_))));
+    }
+
+    const VM_PRINCIPAL: &str = r#"{"id":"a","profiles":["python-compute-vm"]}"#;
+
+    #[test]
+    fn microvm_memory_rounds_down_to_a_whole_mib() {
+        let b = repo_bundle();
+        // 500_000_000 is within the profile limit (512 MiB) but not a whole
+        // MiB; it rounds down to 476 MiB = 499_122_176.
+        let req = r#"{"profile":"python-compute-vm","argv":["python3","-c","1"],"limits":{"memory_bytes":500000000}}"#;
+        let e = b.narrow_json(VM_PRINCIPAL, req).unwrap();
+        assert_eq!(e["limits"]["memory_bytes"], 499_122_176);
+    }
+
+    #[test]
+    fn microvm_memory_below_floor_is_denied() {
+        let b = repo_bundle();
+        // floor is 448 MiB = 469_762_048; 469_762_047 rounds down to 447 MiB.
+        let req = r#"{"profile":"python-compute-vm","argv":["python3","-c","1"],"limits":{"memory_bytes":469762047}}"#;
+        match b.narrow_json(VM_PRINCIPAL, req) {
+            Err(BundleError::Denied(d)) => {
+                assert_eq!(d.code, "memory_below_floor");
+                assert_eq!(d.field, "limits.memory_bytes");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

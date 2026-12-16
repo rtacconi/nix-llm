@@ -206,10 +206,7 @@ fn host_canary_is_not_readable_or_writable() {
         "sandbox wrote the host canary path: {}",
         got.stdout
     );
-    assert_eq!(
-        host_after, token.as_bytes(),
-        "host canary bytes changed"
-    );
+    assert_eq!(host_after, token.as_bytes(), "host canary bytes changed");
 }
 
 #[test]

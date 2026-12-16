@@ -24,4 +24,6 @@ mod linux;
 #[cfg(target_os = "linux")]
 mod spawn;
 #[cfg(target_os = "linux")]
+mod vm;
+#[cfg(target_os = "linux")]
 mod warden;

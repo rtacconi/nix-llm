@@ -23,6 +23,7 @@ pub enum IdMap {
     Slot { base: u32 },
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn spawn(
     layout: &Layout,
     name: &str,
@@ -113,7 +114,7 @@ pub fn spawn(
     })
 }
 
-fn apply_idmap(mode: &IdMap, pid: i32, sock: Option<&Path>) -> Result<(), String> {
+pub(crate) fn apply_idmap(mode: &IdMap, pid: i32, sock: Option<&Path>) -> Result<(), String> {
     match mode {
         IdMap::Caller => nsbx_sys::map_caller(pid).map_err(|e| e.to_string()),
         IdMap::Slot { base } => {
