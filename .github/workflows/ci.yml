@@ -51,7 +51,9 @@ jobs:
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Build the default outputs
         run: nix build .#nsbx .#python-compute .#cli-text --no-link
-      - name: Build microVM artefacts (reproducibility)
+      - name: Build microVM artefacts
+        run: nix build .#nsbx-guest-kernel .#python-compute-vm-guest --no-link
+      - name: Rebuild microVM artefacts (reproducibility)
         run: nix build .#nsbx-guest-kernel .#python-compute-vm-guest --rebuild --no-link
 
   vm-kernels:
