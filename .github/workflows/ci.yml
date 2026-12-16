@@ -21,6 +21,13 @@ jobs:
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
+      - name: Allow full unprivileged user namespaces
+        # Ubuntu's AppArmor `unprivileged_userns` profile denies CAP_SETPCAP in
+        # unprivileged user namespaces, so PR_CAPBSET_DROP (and thus the
+        # nsbx-sys dev-drop test) returns EPERM on GitHub's ubuntu-latest.
+        # Disable the restriction so CI exercises the same kernel behaviour the
+        # design's privilege drop relies on.
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Flake check (no build)
         run: nix flake check --no-build
       - name: Rust fmt
@@ -40,6 +47,8 @@ jobs:
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
+      - name: Allow full unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Build the default outputs
         run: nix build .#nsbx .#python-compute .#cli-text --no-link
       - name: Build microVM artefacts (reproducibility)
@@ -53,6 +62,8 @@ jobs:
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
+      - name: Allow full unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Expose /dev/kvm to the runner
         run: |
           sudo mkdir -p /etc/udev/rules.d
