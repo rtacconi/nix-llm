@@ -93,13 +93,8 @@ pub fn reap_namespace() -> Result<(), Error> {
 }
 
 pub fn pidfd_send_signal(pidfd: BorrowedFd<'_>, signal: i32) -> Result<(), Error> {
-    let sig = rustix::process::Signal::from_named_raw(signal).ok_or_else(|| {
-        Error::from_io(
-            "pidfd_send_signal",
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad signal"),
-        )
-    })?;
-    // Signal 0 is a liveness check. rustix rejects 0, so call the syscall.
+    // Signal 0 is a liveness check: rustix's named-signal lookup rejects it, so
+    // handle it before that lookup and call the syscall directly.
     if signal == 0 {
         // SAFETY: `pidfd` is a valid pidfd borrowed from the caller. Signal 0
         // does not deliver a signal; the kernel only checks that the pid is live.
@@ -110,6 +105,12 @@ pub fn pidfd_send_signal(pidfd: BorrowedFd<'_>, signal: i32) -> Result<(), Error
             Ok(())
         };
     }
+    let sig = rustix::process::Signal::from_named_raw(signal).ok_or_else(|| {
+        Error::from_io(
+            "pidfd_send_signal",
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad signal"),
+        )
+    })?;
     rustix::process::pidfd_send_signal(pidfd, sig)
         .map_err(|e| Error::from_io("pidfd_send_signal", e.into()))
 }
@@ -346,7 +347,7 @@ pub fn sync_all() -> Result<(), crate::Error> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsFd, AsRawFd};
 
     use super::*;
     use crate::{CloneFlags, clone3};
@@ -362,5 +363,19 @@ mod tests {
         .expect("clone");
         let wait = wait_pidfd(child.pidfd.as_raw_fd()).expect("wait");
         assert_eq!(wait.exit_code(), Some(0));
+    }
+
+    #[test]
+    fn pidfd_signal_zero_is_a_liveness_check() {
+        let child = clone3(0, None, || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        })
+        .expect("clone");
+        // Signal 0 never delivers a signal; a live child passes the check.
+        pidfd_send_signal(child.pidfd.as_fd(), 0).expect("live child should pass signal 0");
+        assert!(wait_pidfd(child.pidfd.as_raw_fd()).expect("wait").exited());
+        // Once reaped, the pidfd names no live task, so signal 0 reports ESRCH.
+        let err = pidfd_send_signal(child.pidfd.as_fd(), 0).expect_err("reaped child");
+        assert_eq!(err.raw_os_error(), Some(libc::ESRCH), "{err}");
     }
 }
