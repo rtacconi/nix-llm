@@ -1,0 +1,99 @@
+# Seccomp profile source for the jailed Firecracker VMM (design §2.3, §3.3).
+# The allow list comes from experiment E14's conformance trace: Firecracker
+# 1.16 booting a guest under the slot uid map, Landlock and this filter. The
+# `ioctl` constraint is the safe set plus every KVM request (type 0xAE).
+name = "vmm"
+version = "1.0.0"
+extends = "base"
+
+[[allow]]
+name = "ioctl"
+reason = "drive /dev/kvm (KVM requests) and terminal/descriptor queries"
+constraint = "ioctl_kvm"
+
+[[allow]]
+name = "prctl"
+reason = "install Firecracker's own seccomp filters (NO_NEW_PRIVS) and thread names"
+constraint = "prctl_vmm"
+
+[[allow]]
+name = "socket"
+reason = "vsock host Unix sockets"
+constraint = "socket_families"
+families = ["unix"]
+
+[[allow]]
+name = "bind"
+reason = "vsock host Unix socket bind"
+
+[[allow]]
+name = "listen"
+reason = "vsock host Unix socket listen"
+
+[[allow]]
+name = "connect"
+reason = "vsock host Unix socket connect"
+
+[[allow]]
+name = "accept4"
+reason = "vsock host Unix socket accept"
+
+[[allow]]
+name = "getsockname"
+reason = "vsock socket queries"
+
+[[allow]]
+name = "getpeername"
+reason = "vsock socket queries"
+
+[[allow]]
+name = "setsockopt"
+reason = "vsock socket options"
+
+[[allow]]
+name = "getsockopt"
+reason = "vsock socket options"
+
+[[allow]]
+name = "shutdown"
+reason = "vsock socket shutdown"
+
+[[allow]]
+name = "sendto"
+reason = "vsock socket I/O"
+
+[[allow]]
+name = "recvfrom"
+reason = "vsock socket I/O"
+
+[[allow]]
+name = "sendmsg"
+reason = "vsock socket I/O incl. descriptor passing"
+
+[[allow]]
+name = "recvmsg"
+reason = "vsock socket I/O"
+
+[[allow]]
+name = "dup2"
+reason = "duplicate descriptors (seccompiler)"
+
+[[allow]]
+name = "poll"
+reason = "wait on descriptors (vsock forwarding)"
+
+[[allow]]
+name = "epoll_wait"
+reason = "event loop wait"
+
+[[allow]]
+name = "memfd_create"
+reason = "virtio device shared memory"
+
+[[allow]]
+name = "timerfd_create"
+reason = "VMM timers"
+
+[[allow]]
+name = "timerfd_settime"
+reason = "arm VMM timers"

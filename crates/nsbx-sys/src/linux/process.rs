@@ -28,7 +28,10 @@ pub fn pidfd_pid(pidfd: BorrowedFd<'_>) -> Result<i32, Error> {
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("Pid:") {
             return rest.trim().parse::<i32>().map_err(|_| {
-                Error::from_io("fdinfo", std::io::Error::other(format!("bad Pid line {line}")))
+                Error::from_io(
+                    "fdinfo",
+                    std::io::Error::other(format!("bad Pid line {line}")),
+                )
             });
         }
     }
@@ -90,13 +93,8 @@ pub fn reap_namespace() -> Result<(), Error> {
 }
 
 pub fn pidfd_send_signal(pidfd: BorrowedFd<'_>, signal: i32) -> Result<(), Error> {
-    let sig = rustix::process::Signal::from_named_raw(signal).ok_or_else(|| {
-        Error::from_io(
-            "pidfd_send_signal",
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad signal"),
-        )
-    })?;
-    // Signal 0 is a liveness check. rustix rejects 0, so call the syscall.
+    // Signal 0 is a liveness check: rustix's named-signal lookup rejects it, so
+    // handle it before that lookup and call the syscall directly.
     if signal == 0 {
         // SAFETY: `pidfd` is a valid pidfd borrowed from the caller. Signal 0
         // does not deliver a signal; the kernel only checks that the pid is live.
@@ -107,6 +105,12 @@ pub fn pidfd_send_signal(pidfd: BorrowedFd<'_>, signal: i32) -> Result<(), Error
             Ok(())
         };
     }
+    let sig = rustix::process::Signal::from_named_raw(signal).ok_or_else(|| {
+        Error::from_io(
+            "pidfd_send_signal",
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad signal"),
+        )
+    })?;
     rustix::process::pidfd_send_signal(pidfd, sig)
         .map_err(|e| Error::from_io("pidfd_send_signal", e.into()))
 }
@@ -122,6 +126,12 @@ impl Wait {
 
     pub fn exit_code(&self) -> Option<i32> {
         self.status.exit_status()
+    }
+
+    /// The number of the signal that terminated the process, if it was killed
+    /// by a signal (e.g. SIGSYS from a seccomp filter).
+    pub fn signal(&self) -> Option<i32> {
+        self.status.terminating_signal()
     }
 }
 
@@ -184,6 +194,30 @@ pub fn set_no_new_privs() -> Result<(), Error> {
     }
 }
 
+/// `reboot(LINUX_REBOOT_CMD_RESTART)` from guest stage 2. With `reboot=k` on
+/// the kernel command line, Firecracker exits on the guest reset.
+pub fn reboot_restart() -> Result<(), Error> {
+    const LINUX_REBOOT_MAGIC1: u32 = 0xfee1_dead;
+    const LINUX_REBOOT_MAGIC2: u32 = 672_274_793;
+    const LINUX_REBOOT_CMD_RESTART: u32 = 0x0123_4567;
+    // SAFETY: the magic values are the documented reboot ABI. This only resets
+    // the guest (the caller runs as PID 1 inside the microVM).
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_reboot,
+            LINUX_REBOOT_MAGIC1,
+            LINUX_REBOOT_MAGIC2,
+            LINUX_REBOOT_CMD_RESTART,
+            0,
+        )
+    };
+    if rc < 0 {
+        Err(Error::last("reboot"))
+    } else {
+        Ok(())
+    }
+}
+
 pub fn wait_pidfd(pidfd: std::os::fd::RawFd) -> Result<Wait, Error> {
     // SAFETY: the raw fd is borrowed for the duration of the wait and is not closed.
     let borrowed = unsafe { BorrowedFd::borrow_raw(pidfd) };
@@ -235,27 +269,85 @@ pub fn wait_child(pid: i32) -> Result<ChildExit, crate::Error> {
     if rc < 0 {
         return Err(crate::Error::last("waitpid"));
     }
+    Ok(decode_status(status))
+}
+
+/// Non-blocking `waitpid`. Returns `Ok(None)` when the child has not exited
+/// yet, so an init can poll a control fd between waits (design §3.5 step 7).
+pub fn wait_child_nohang(pid: i32) -> Result<Option<ChildExit>, crate::Error> {
+    let mut status = 0;
+    // SAFETY: `pid` is a child of this process and `status` is a writable int.
+    let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+    if rc < 0 {
+        return Err(crate::Error::last("waitpid"));
+    }
+    if rc == 0 {
+        return Ok(None);
+    }
+    Ok(Some(decode_status(status)))
+}
+
+fn decode_status(status: libc::c_int) -> ChildExit {
     if libc::WIFEXITED(status) {
-        Ok(ChildExit {
+        ChildExit {
             code: Some(libc::WEXITSTATUS(status)),
             signal: None,
-        })
+        }
     } else if libc::WIFSIGNALED(status) {
-        Ok(ChildExit {
+        ChildExit {
             code: None,
             signal: Some(libc::WTERMSIG(status)),
-        })
+        }
     } else {
-        Ok(ChildExit {
+        ChildExit {
             code: None,
             signal: None,
-        })
+        }
     }
+}
+
+/// `setsid()`: make the caller a session and process-group leader, so init can
+/// later signal the whole workload process group with `kill_pgid`.
+pub fn setsid() -> Result<(), crate::Error> {
+    // SAFETY: setsid takes no arguments and only affects the calling process.
+    let rc = unsafe { libc::setsid() };
+    if rc < 0 {
+        Err(crate::Error::last("setsid"))
+    } else {
+        Ok(())
+    }
+}
+
+/// `kill(-pgid, signal)`: signal an entire process group. `ESRCH` means the
+/// group is already gone, which is not an error for a reap loop.
+pub fn kill_pgid(pgid: i32, signal: i32) -> Result<(), crate::Error> {
+    // SAFETY: a negative pid names a process group; the signal number is a
+    // caller-chosen constant. This only signals processes in the caller's pid
+    // namespace.
+    let rc = unsafe { libc::kill(-pgid, signal) };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            Ok(())
+        } else {
+            Err(crate::Error::from_io("kill", err))
+        }
+    } else {
+        Ok(())
+    }
+}
+
+/// Flush dirty data to stable storage before a guest reset, so collected
+/// artefacts are durable (design §3.5 step 9).
+pub fn sync_all() -> Result<(), crate::Error> {
+    // SAFETY: sync takes no arguments and has no side effect beyond flushing.
+    unsafe { libc::sync() };
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsFd, AsRawFd};
 
     use super::*;
     use crate::{CloneFlags, clone3};
@@ -271,5 +363,19 @@ mod tests {
         .expect("clone");
         let wait = wait_pidfd(child.pidfd.as_raw_fd()).expect("wait");
         assert_eq!(wait.exit_code(), Some(0));
+    }
+
+    #[test]
+    fn pidfd_signal_zero_is_a_liveness_check() {
+        let child = clone3(0, None, || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        })
+        .expect("clone");
+        // Signal 0 never delivers a signal; a live child passes the check.
+        pidfd_send_signal(child.pidfd.as_fd(), 0).expect("live child should pass signal 0");
+        assert!(wait_pidfd(child.pidfd.as_raw_fd()).expect("wait").exited());
+        // Once reaped, the pidfd names no live task, so signal 0 reports ESRCH.
+        let err = pidfd_send_signal(child.pidfd.as_fd(), 0).expect_err("reaped child");
+        assert_eq!(err.raw_os_error(), Some(libc::ESRCH), "{err}");
     }
 }

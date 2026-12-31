@@ -1,6 +1,6 @@
 //! Start `nsbx-warden` between the sandbox pipes and the supervisor.
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::os::fd::{AsRawFd, OwnedFd};
 
 use nsbx_sys::{clone3, dup2, execve, pipe};
@@ -17,6 +17,7 @@ pub fn spawn(
     stderr_in: OwnedFd,
     status_in: OwnedFd,
     cap: u64,
+    vm: bool,
 ) -> Result<Forwarder, String> {
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     let path = me
@@ -43,6 +44,7 @@ pub fn spawn(
     let status_out = status_w.as_raw_fd();
     let bin = CString::new(path.to_string_lossy().as_bytes()).map_err(|_| "nul".to_string())?;
     let cap_arg = CString::new(cap.to_string()).map_err(|_| "nul".to_string())?;
+    let vm_arg = CString::new("--vm").map_err(|_| "nul".to_string())?;
     let child = clone3(0, None, move || {
         let _ = dup2(in_fd, 4);
         let _ = dup2(err_in, 5);
@@ -50,11 +52,12 @@ pub fn spawn(
         let _ = dup2(err_fd, 7);
         let _ = dup2(status_fd, 8);
         let _ = dup2(status_out, 9);
-        let err = execve(
-            bin.as_c_str(),
-            &[bin.as_c_str(), cap_arg.as_c_str()],
-            &[] as &[&std::ffi::CStr],
-        );
+        let argv: &[&CStr] = if vm {
+            &[bin.as_c_str(), cap_arg.as_c_str(), vm_arg.as_c_str()]
+        } else {
+            &[bin.as_c_str(), cap_arg.as_c_str()]
+        };
+        let err = execve(bin.as_c_str(), argv, &[] as &[&std::ffi::CStr]);
         let _ = nsbx_sys::write_fd(2, err.to_string().as_bytes());
     })
     .map_err(|e| e.to_string())?;
@@ -66,6 +69,9 @@ pub fn spawn(
     drop(status_w);
     nonblock(&out_r)?;
     nonblock(&err_r)?;
+    if vm {
+        nonblock(&status_r)?;
+    }
     Ok(Forwarder {
         stdout: out_r,
         stderr: err_r,

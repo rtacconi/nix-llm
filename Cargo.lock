@@ -286,6 +286,7 @@ dependencies = [
  "seccompiler",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "toml",
 ]
@@ -335,6 +336,7 @@ dependencies = [
 name = "nsbx-supervisor"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "nsbx-cgroup",
  "nsbx-core",
  "nsbx-policy",
@@ -364,6 +366,7 @@ dependencies = [
  "nsbx-proto",
  "nsbx-sys",
  "seccompiler",
+ "serde_json",
 ]
 
 [[package]]

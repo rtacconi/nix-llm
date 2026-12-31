@@ -27,6 +27,10 @@ pub struct Spec {
     /// Full `/proc` with synthetic `meminfo` and `cpuinfo`.
     pub proc_full: bool,
     pub memory_bytes: u64,
+    /// Profile storage sizes; the guest mounts tmpfs with these (design §3.5).
+    pub storage: nsbx_policy::profile::Storage,
+    /// Effective pids limit for the guest workload cgroup.
+    pub pids: u32,
 }
 
 pub struct Private {

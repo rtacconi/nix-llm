@@ -102,11 +102,13 @@ class JobManager:
         self._tasks: set[asyncio.Task[None]] = set()
         self.connected = False
         self.profiles: list[str] = []
+        self.features: dict[str, Any] = {}
 
     async def start(self) -> None:
         """Connect to the supervisor and learn which profiles it offers."""
         ack = await self._client.connect(self.on_frame, self.on_disconnect)
         self.profiles = list(ack.get("profiles", []))
+        self.features = ack.get("features", {})
         self.connected = True
 
     # ---- API used by the HTTP layer -------------------------------------

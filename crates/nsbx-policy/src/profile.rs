@@ -34,6 +34,23 @@ pub struct CpuMax {
     pub period_us: u64,
 }
 
+/// Firecracker's memory unit. MicroVM memory limits and defaults must be whole
+/// MiB, and the effective memory is rounded down to a MiB after narrowing.
+pub const MIB: u64 = 1024 * 1024;
+
+/// The `[vm]` table of a `backend = "microvm"` profile (design §2.1). It is
+/// required exactly for microVM profiles and an error on a namespace profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Vm {
+    /// Guest vCPUs, `1..=vcpus_max` of the host config.
+    pub vcpus: u32,
+    /// VMM exec -> guest "setup done" record, at most `limits.wall_ms`.
+    pub boot_timeout_ms: u64,
+    /// Host memory for the VMM itself, on top of guest RAM.
+    pub vmm_overhead_bytes: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Storage {
@@ -90,6 +107,9 @@ pub struct Profile {
     /// Bound by the co-built `policy.json`; absent in source profiles.
     #[serde(default)]
     pub runtime: Option<String>,
+    /// VM sizing and boot budget; required exactly when `backend = "microvm"`.
+    #[serde(default)]
+    pub vm: Option<Vm>,
     pub seccomp: String,
     pub executables: BTreeSet<String>,
     pub proc: ProcMode,
@@ -209,6 +229,46 @@ impl Profile {
                 format!("memory_bytes must be at least the storage floor {floor}"),
             );
         }
+        // The `[vm]` table belongs exactly to microVM profiles (design §2.1).
+        match (self.backend, self.vm) {
+            (Backend::Namespace, Some(_)) => {
+                return err("vm", "[vm] is only valid on a microvm profile".to_string());
+            }
+            (Backend::Microvm, None) => {
+                return err("vm", "a microvm profile needs a [vm] table".to_string());
+            }
+            _ => {}
+        }
+        if self.backend == Backend::Microvm {
+            let vm = self.vm.expect("checked above");
+            if vm.vcpus == 0 {
+                return err("vm", "vcpus must be at least 1".into());
+            }
+            if vm.boot_timeout_ms == 0 || vm.boot_timeout_ms > self.limits.wall_ms {
+                return err("vm", "boot_timeout_ms must be 1..=limits.wall_ms".into());
+            }
+            if vm.vmm_overhead_bytes == 0 {
+                return err("vm", "vmm_overhead_bytes must be greater than zero".into());
+            }
+            if self.limits.memory_bytes % MIB != 0 {
+                return err(
+                    "limits",
+                    "memory_bytes must be a multiple of 1 MiB for a microvm profile".into(),
+                );
+            }
+            if self.defaults.memory_bytes.is_some_and(|d| d % MIB != 0) {
+                return err(
+                    "defaults",
+                    "memory_bytes must be a multiple of 1 MiB for a microvm profile".into(),
+                );
+            }
+            if self.network.mode != NetworkMode::None {
+                return err(
+                    "network",
+                    "a microvm profile requires network.mode = \"none\"".into(),
+                );
+            }
+        }
         match self.network.mode {
             NetworkMode::None if !self.network.egress_domains.is_empty() => {
                 return err(
@@ -249,6 +309,7 @@ impl Profile {
     /// job valid under `self` is valid under `other`.
     pub fn is_narrower_or_equal(&self, other: &Profile) -> bool {
         self.backend == other.backend
+            && self.vm == other.vm
             && self.executables.is_subset(&other.executables)
             && (!self.workspace_exec || other.workspace_exec)
             && self.limits.within(&other.limits)
@@ -297,6 +358,34 @@ pub fn valid_store_path(s: &str) -> bool {
         && !name.contains(['/', '\0'])
 }
 
+/// A store path or a path under one (e.g. `...-firecracker/bin/firecracker`).
+/// Every component after the store name must be a non-empty, non-`..` name.
+pub fn valid_store_under(s: &str) -> bool {
+    if valid_store_path(s) {
+        return true;
+    }
+    let Some(rest) = s.strip_prefix("/nix/store/") else {
+        return false;
+    };
+    let Some((hash, tail)) = rest.split_at_checked(32) else {
+        return false;
+    };
+    if !hash
+        .bytes()
+        .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
+    {
+        return false;
+    }
+    let Some((name, sub)) = tail.split_once('/') else {
+        return false;
+    };
+    if name.len() <= 1 || !name.starts_with('-') {
+        return false;
+    }
+    sub.split('/')
+        .all(|c| !c.is_empty() && c != "." && c != ".." && !c.contains('\0'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,5 +411,148 @@ mod tests {
         assert!(valid_version("1.2.3"));
         assert!(!valid_version("1.2"));
         assert!(!valid_version("1.2.x"));
+    }
+
+    fn microvm() -> Profile {
+        let text = r#"
+            name = "vm"
+            version = "1.0.0"
+            backend = "microvm"
+            seccomp = "python"
+            executables = ["python3"]
+            proc = "subset"
+            workspace_exec = false
+            collect_prefixes = ["out"]
+            write_back = "refuse"
+            [vm]
+            vcpus = 1
+            boot_timeout_ms = 10_000
+            vmm_overhead_bytes = 67_108_864
+            [limits]
+            wall_ms = 60_000
+            cpu_ms = 30_000
+            memory_bytes = 536_870_912
+            pids = 128
+            output_bytes = 1_048_576
+            [cpu]
+            quota_us = 100_000
+            period_us = 100_000
+            [storage]
+            workspace_bytes = 134_217_728
+            tmp_bytes = 33_554_432
+            shm_bytes = 33_554_432
+            headroom_bytes = 268_435_456
+            [network]
+            mode = "none"
+            [io]
+            input_bytes_max = 8_388_608
+            artifact_bytes_max = 8_388_608
+            grace_max_ms = 5_000
+        "#;
+        Profile::from_toml(text).expect("valid microvm profile")
+    }
+
+    #[test]
+    fn microvm_profile_requires_the_vm_table() {
+        // A `[vm]` table on a namespace profile is an error.
+        let with_vm = r#"
+            name = "ns"
+            version = "1.0.0"
+            backend = "namespace"
+            seccomp = "python"
+            executables = ["python3"]
+            proc = "subset"
+            workspace_exec = false
+            [limits]
+            wall_ms = 60_000
+            cpu_ms = 30_000
+            memory_bytes = 536_870_912
+            pids = 128
+            output_bytes = 1_048_576
+            [cpu]
+            quota_us = 100_000
+            period_us = 100_000
+            [storage]
+            workspace_bytes = 134_217_728
+            tmp_bytes = 33_554_432
+            shm_bytes = 33_554_432
+            headroom_bytes = 268_435_456
+            [network]
+            mode = "none"
+            [io]
+            input_bytes_max = 8_388_608
+            artifact_bytes_max = 8_388_608
+            grace_max_ms = 5_000
+            [vm]
+            vcpus = 1
+            boot_timeout_ms = 10_000
+            vmm_overhead_bytes = 67_108_864
+        "#;
+        let err = Profile::from_toml(with_vm).unwrap_err();
+        assert!(err.contains("[vm]"), "{err}");
+
+        // A microvm profile without `[vm]` is an error.
+        let no_vm = r#"
+            name = "vm"
+            version = "1.0.0"
+            backend = "microvm"
+            seccomp = "python"
+            executables = ["python3"]
+            proc = "subset"
+            workspace_exec = false
+            [limits]
+            wall_ms = 60_000
+            cpu_ms = 30_000
+            memory_bytes = 536_870_912
+            pids = 128
+            output_bytes = 1_048_576
+            [cpu]
+            quota_us = 100_000
+            period_us = 100_000
+            [storage]
+            workspace_bytes = 134_217_728
+            tmp_bytes = 33_554_432
+            shm_bytes = 33_554_432
+            headroom_bytes = 268_435_456
+            [network]
+            mode = "none"
+            [io]
+            input_bytes_max = 8_388_608
+            artifact_bytes_max = 8_388_608
+            grace_max_ms = 5_000
+        "#;
+        let err = Profile::from_toml(no_vm).unwrap_err();
+        assert!(err.contains("vm"), "{err}");
+    }
+
+    #[test]
+    fn microvm_profile_validates_mib_vcpus_boot_and_network() {
+        let good = microvm();
+        assert!(good.validate().is_ok());
+
+        // vcpus = 0.
+        let mut p = good.clone();
+        p.vm.as_mut().unwrap().vcpus = 0;
+        assert!(p.validate().unwrap_err().to_string().contains("vcpus"));
+
+        // boot_timeout_ms > wall_ms.
+        let mut p = good.clone();
+        p.vm.as_mut().unwrap().boot_timeout_ms = 120_000;
+        assert!(
+            p.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("boot_timeout_ms")
+        );
+
+        // Non-MiB memory.
+        let mut p = good.clone();
+        p.limits.memory_bytes = 536_870_913;
+        assert!(p.validate().unwrap_err().to_string().contains("MiB"));
+
+        // egress-proxy network on a microvm profile.
+        let mut p = good.clone();
+        p.network.mode = NetworkMode::EgressProxy;
+        assert!(p.validate().unwrap_err().to_string().contains("none"));
     }
 }

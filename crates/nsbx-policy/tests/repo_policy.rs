@@ -218,6 +218,15 @@ proptest! {
             prop_assert!(e.within_profile(&p), "not within profile: {e:?}");
             prop_assert!(e.within_principal(&principal), "not within principal: {e:?}");
             prop_assert!(e.within_request(&req), "not within request: {e:?}");
+            // MicroVM memory is rounded down to a whole MiB so Firecracker can
+            // take it (design §2.2 & Test 6).
+            if p.backend == nsbx_policy::profile::Backend::Microvm {
+                prop_assert_eq!(
+                    e.limits.memory_bytes % nsbx_policy::profile::MIB,
+                    0,
+                    "microvm memory not MiB-aligned"
+                );
+            }
         }
     }
 }

@@ -112,7 +112,9 @@ fn path_ok(text: &str) -> bool {
         && !text.contains('\\')
         && !text.contains('\n')
         && !text.contains('\0')
-        && text.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
+        && text
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
 #[cfg(test)]

@@ -70,8 +70,24 @@ def create_app(jobs: JobManager, auth: TokenAuth, policy: Policy) -> Starlette:
             denial = json.loads(e.args[0])
             message = f"{denial['field']}: {denial['hint']}"
             return JSONResponse({"error": {"category": "policy", "message": message, **denial}}, status_code=422)
+        # A disconnected supervisor is always retryable 503, before any
+        # feature-gating decision, so a temporarily disconnected supervisor
+        # never turns a microVM submit into a non-retryable 422 (design §2.7).
         if not jobs.connected:
             return _problem(503, "supervisor_unavailable", "the sandbox supervisor is not connected", retryable=True)
+        # A microVM profile is only "implemented" when the supervisor reported
+        # the backend on; otherwise submission is refused here (design §2.7).
+        env = json.loads(policy.environment(req.profile))
+        if env.get("implemented", {}).get("microvm"):
+            microvm_on = bool(jobs.features.get("microvm"))
+            if not microvm_on:
+                return _problem(
+                    422,
+                    "unsupported_feature",
+                    "the microvm backend is not enabled on this supervisor",
+                    field="backend",
+                    requested="microvm",
+                )
         try:
             return await jobs.submit(principal.id, req)
         except Busy:
@@ -133,17 +149,24 @@ def create_app(jobs: JobManager, auth: TokenAuth, policy: Policy) -> Starlette:
         name = request.path_params["name"]
         if name not in visible_profiles(principal):
             return _problem(404, "not_found", "no such profile for this principal")
-        return JSONResponse(json.loads(policy.environment(name)))
+        env = json.loads(policy.environment(name))
+        # `implemented.microvm` is true only when the profile is a microVM
+        # profile AND the supervisor reported `microvm: true` (design §2.7).
+        microvm_ready = bool(jobs.features.get("microvm")) if jobs.connected else False
+        if env.get("implemented", {}).get("microvm"):
+            env["implemented"]["microvm"] = microvm_ready
+        return JSONResponse(env)
 
     async def health(request: Request) -> Response:
         status = 200 if jobs.connected else 503
+        microvm = bool(jobs.features.get("microvm")) if jobs.connected else False
         return JSONResponse(
             {
                 "supervisor_connected": jobs.connected,
                 "features": {
                     "namespace": True,
                     "egress_proxy": False,
-                    "microvm": False,
+                    "microvm": microvm,
                 },
             },
             status_code=status,
