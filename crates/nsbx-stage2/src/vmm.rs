@@ -5,6 +5,7 @@
 
 use std::ffi::CString;
 use std::os::fd::{AsFd, AsRawFd, IntoRawFd};
+use std::os::unix::fs::PermissionsExt;
 
 use nsbx_sys::Error;
 
@@ -110,6 +111,23 @@ fn main_(spec: VmSpec, id: &str) -> Result<(), Error> {
     let vmm_seccomp =
         std::fs::read("/vmm-seccomp.bin").map_err(|e| Error::from_io("vmm-seccomp", e))?;
     if spec.production {
+        // The supervisor creates vm-<id> 0700 owned by namespace root and binds
+        // the vsock listeners without group write. The VMM runs as namespace
+        // uid/gid 1000, so it could neither create /vm/v.sock nor connect to
+        // the listeners (design §3.3 step 5). Keep the supervisor as owner and
+        // give gid 1000 (the slot's mapped workload gid) rwx on /vm and rw on
+        // the listener sockets.
+        let vm = c("/vm")?;
+        nsbx_sys::chown_path(&vm, 0, 1000)?;
+        std::fs::set_permissions("/vm", std::fs::Permissions::from_mode(0o770))
+            .map_err(|e| Error::from_io("vm-dir", e))?;
+        for name in ["v.sock_1024", "v.sock_1025", "v.sock_1026"] {
+            let path = format!("/vm/{name}");
+            let cpath = c(&path)?;
+            nsbx_sys::chown_path(&cpath, 0, 1000)?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660))
+                .map_err(|e| Error::from_io("vm-sock", e))?;
+        }
         nsbx_sys::assume_workload_uid()?;
     } else {
         nsbx_sys::drop_dev_privileges()?;
