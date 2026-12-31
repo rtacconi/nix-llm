@@ -352,6 +352,7 @@
             profile = ./policy/profiles/python-compute-vm.toml;
             allowlist = ./policy/allowlists/python-compute-vm.txt;
           };
+          vmRegistration = pkgs.closureInfo { rootPaths = [ vmRuntime ]; };
           jobNode = extra: {
             imports = [
               ./nix/module.nix
@@ -567,10 +568,12 @@
               environment.etc."nsbx/principals.json".text = ''
                 [{"id":"agent-a","profiles":["python-compute-vm"]}]
               '';
+              environment.etc."nsbx/registration".source = "${vmRegistration}/registration";
             };
             testScript = ''
               microvm.start()
               microvm.succeed("test -c /dev/kvm")
+              microvm.succeed("nix-store --load-db < /etc/nsbx/registration")
               microvm.succeed("mkdir -p /run/nsbx/vm && chmod 700 /run/nsbx/vm")
               vm_runtime = microvm.succeed("readlink -f ${vmRuntime}").strip()
               vm_etc = microvm.succeed("readlink -f ${vmRuntime}/etc").strip()
